@@ -76,9 +76,9 @@ round):
 
 | Mode | A message gets | Passed | Cost per message | Time per message |
 | --- | --- | --- | --- | --- |
-| resume (default) | the whole SDK session so far | 45/45 | $0.009 | 5–6 s |
+| resume (old default) | the whole SDK session so far | 45/45 | $0.009 | 5–6 s |
 | fresh | a new session, memory only | 30/45 | $0.003–0.007 | 5–8 s |
-| recent | a new session, memory and the last 5 exchanges as text | 45/45* | $0.005–0.006 | 6 s |
+| recent (new default) | a new session, memory and the last 5 exchanges as text | 45/45* | $0.005–0.006 | 6 s |
 
 \* 44/45 as run; the miss was the check (the bot wrote "Tue, Dec 1", the check wanted "Tuesday").
 Fixed; scenario 19 then passed 5/5.

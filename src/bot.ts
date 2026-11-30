@@ -37,9 +37,9 @@ const needsApproval = new Set(["mcp__slack__send_message"]);
 // Memory starts a new session's first message, not the system prompt: the SDK caches the system prompt
 // as one block, so a memory change there re-bills core and persona. MEMORY_AT=system puts it back.
 const memoryAt = process.env.MEMORY_AT ?? "message";
-// SESSION=resume: one SDK session per chat, resumed each message. fresh: a new session per message,
-// memory only. recent: a new session per message plus the last few exchanges as plain text.
-const sessionMode = process.env.SESSION ?? "resume";
+// SESSION=recent: a new SDK session per message, with memory and the last few exchanges as plain text.
+// resume: one session per chat, resumed each message. fresh: a new session per message, memory only.
+const sessionMode = process.env.SESSION ?? "recent";
 
 function systemPrompt(bot: Bot, botDir: string, memory: string) {
   const fill = (s: string) => s.replaceAll("{owner}", bot.owner).replaceAll("{today}", new Date().toDateString());

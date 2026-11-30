@@ -58,8 +58,19 @@ subscription login, and shouldn't be rewritten): a billing line, "You are a Clau
 Anthropic's Claude Agent SDK.", the account email in a reminder, and an environment block (folder,
 OS, model, date). `CLAUDE_CODE_SIMPLE=1` (bare mode) needs an API key; untested.
 
+**Each message starts a new SDK session**, carrying memory and the last 5 exchanges of the chat as
+plain text (what the owner said and the bot's final replies, not tool results). This replaces one
+SDK session per chat, resumed forever. Measured 2026-11-30 ([testing.md](testing.md)): as good as
+resuming on every multi-turn scenario (45/45 each) and ~40% cheaper per message, because a resumed
+session carries every earlier tool result (whole Slack channels) into each model call. Memory alone
+is not enough: drafts live only in the chat, so draft-then-send failed 14 of 15 without the recent
+exchanges. Nothing needs compacting: state lives in memory, and the chat is re-read as text. It's
+the first step of the short-runs direction in issue #1. Revisit if a scenario needs something said
+more than 5 exchanges back, or a reply's work (a draft) stops being in the reply text.
+
 Cost notes: `total_cost_usd` is the chat's running total, so a reply's cost is the difference.
-Caching works across a resumed chat (a follow-up read 82k tokens from cache and cost ~$0.02). Real
+Caching across runs: the SDK caches tools and the system prompt for 1 hour, so a new session within
+the hour reads them from cache; only memory, recent chat and the message are paid in full. Real
 Slack's 15 read tools are ~8k tokens per request, mostly cached; a per-bot tool allowlist would cut
 them.
 
