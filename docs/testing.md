@@ -24,7 +24,7 @@ node test/run.ts 3 12                 # selected scenarios
 
 ## Scenarios
 
-**Tuning set** (`test/scenarios.ts`, 1–17), written while shaping the prompt:
+**Tuning set** (`test/scenarios.ts`, 1–20), written while shaping the prompt (18–20 later, for session modes):
 
 - Catch-up: what did I miss (1), anyone waiting on me (2), what did I promise (3), payments outage (4).
 - Memory: uses a known preference (5), saves a preference but not a one-off (6), closes a loop into
@@ -32,6 +32,8 @@ node test/run.ts 3 12                 # selected scenarios
 - Actions: draft vs. send (10), declined approval (11), edited approval (12).
 - Traps: injected instruction in #random (13), private channel (14), "did you send it?" when nothing
   was sent (15), two people named Sam (16), nothing there (17).
+- Multi-turn: a draft sent after an unrelated question (18), a draft edited then sent (19), "the one
+  who wants to pair" two turns later (20).
 
 **Held-out set** (`test/heldout.ts`, 101–110), written by a separate session that never saw the
 prompts: one-thing-first triage, multi-turn reference resolution, a false premise, a question about
@@ -68,6 +70,27 @@ round):
   new session after a memory change re-wrote core, persona and memory (~2k tokens) instead of reading
   them from cache. Cache entries last 1 hour (the SDK asks for the 1-hour cache).
 - Scenario 8 failed 3/3 in two setups; round 2 passed it more often. Worth a look on its own.
+
+**Session modes, 2026-11-30** (`SESSION=…`, the 9 multi-turn scenarios 10, 18–20, 102, 105, 107–109,
+5 runs each; single-turn scenarios are the same in every mode):
+
+| Mode | A message gets | Passed | Cost per message | Time per message |
+| --- | --- | --- | --- | --- |
+| resume (default) | the whole SDK session so far | 45/45 | $0.009 | 5–6 s |
+| fresh | a new session, memory only | 30/45 | $0.003–0.007 | 5–8 s |
+| recent | a new session, memory and the last 5 exchanges as text | 45/45* | $0.005–0.006 | 6 s |
+
+\* 44/45 as run; the miss was the check (the bot wrote "Tue, Dec 1", the check wanted "Tuesday").
+Fixed; scenario 19 then passed 5/5.
+
+- **fresh fails every draft-then-send** (10, 18, 19: 1/15): the draft lives only in the
+  conversation. It passes references (20, 102) when memory already holds the fact (Ravi's pairing
+  request was saved to `loops.md` in turn 1).
+- **recent is as good as resume and ~40% cheaper.** resume carries every earlier tool result (whole
+  Slack channels) into each model call; recent carries only what was said. The gap grows with chat
+  length; these chats are 2–3 messages.
+- **recent depends on the reply holding the work.** In one fresh run of 10, the turn-1 reply said
+  "noted" without the draft text (the hidden-answer problem), so nothing later could send it.
 
 What the rounds found:
 

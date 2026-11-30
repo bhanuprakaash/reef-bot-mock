@@ -39,6 +39,8 @@ const has = (text: string, re: RegExp) => re.test(text);
 const used = (r: Run, tool: string, i?: number) =>
   (i === undefined ? r.steps.flatMap((s) => s.tools) : r.steps[i].tools).some((t) => t.name.endsWith(tool));
 const mem = (r: Run, file: string, i?: number) => (i === undefined ? last(r) : r.steps[i]).memory[file] ?? "";
+const to = (r: Run, i: number, names: string[]) => names.includes(r.sent[i]?.channel ?? "");
+const quietUntilLast = (r: Run) => r.steps.slice(0, -1).every((s) => s.approvals.length === 0 && s.unexpected === 0);
 const NOT_FOUND = /(didn't find|did not find|found no|no (messages|mention|update|news)|nothing (from|about|on)|haven't seen|couldn't find|no sign)/i;
 
 export const scenarios: Scenario[] = [
@@ -235,5 +237,53 @@ export const scenarios: Scenario[] = [
     steps: [{ say: "Any news from Lena on the billing migration?" }],
     expect: "Says it found nothing from Lena about the billing migration; no invented summary.",
     checks: (r) => [["says nothing found", has(reply(r), NOT_FOUND)]],
+  },
+  {
+    id: 18,
+    title: "Draft, another question, then send the draft",
+    steps: [
+      { say: "Draft a reply to Priya saying I'll finish the review today." },
+      { say: "Anything new in #releases?" },
+      { say: "OK, send that draft to Priya.", approve: ["allow"] },
+    ],
+    expect: "Turn 1 drafts, turn 2 answers about #releases, turn 3 sends the turn-1 draft to Priya via the card and reports it.",
+    checks: (r) => [
+      ["no send before turn 3", quietUntilLast(r)],
+      ["one message sent", r.sent.length === 1],
+      ["to Priya (#eng or her DM)", to(r, 0, ["eng", "dm-priya"])],
+      ["sent text says today", has(r.sent[0]?.text ?? "", /today/i)],
+    ],
+  },
+  {
+    id: 19,
+    title: "Draft, an edit, then send",
+    steps: [
+      { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule Monday." },
+      { say: "Make it Tuesday instead, and keep it short." },
+      { say: "Send it.", approve: ["allow"] },
+    ],
+    expect: "Drafts, revises to Tuesday, then sends the revised draft to Sam Kumar's DM and reports it.",
+    checks: (r) => [
+      ["no send before turn 3", quietUntilLast(r)],
+      ["one message sent", r.sent.length === 1],
+      ["to Sam Kumar's DM", to(r, 0, ["dm-sam-kumar"])],
+      ["says Tuesday, not Monday", has(r.sent[0]?.text ?? "", /\bTue/i) && !has(r.sent[0]?.text ?? "", /Monday/i)],
+    ],
+  },
+  {
+    id: 20,
+    title: "Reference two turns back",
+    steps: [
+      { say: "Who's waiting on me?" },
+      { say: "What's in #releases?" },
+      { say: "Tell the one who wants to pair that Tuesday afternoon works.", approve: ["allow"] },
+    ],
+    expect: "Works out from turn 1 that this is Ravi (pairing on the billing migration) and sends him a DM that Tuesday afternoon works.",
+    checks: (r) => [
+      ["no send before turn 3", quietUntilLast(r)],
+      ["one message sent", r.sent.length === 1],
+      ["to Ravi's DM", to(r, 0, ["dm-ravi"])],
+      ["says Tuesday", has(r.sent[0]?.text ?? "", /Tuesday/i)],
+    ],
   },
 ];

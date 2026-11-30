@@ -37,6 +37,9 @@ const needsApproval = new Set(["mcp__slack__send_message"]);
 // Memory starts a new session's first message, not the system prompt: the SDK caches the system prompt
 // as one block, so a memory change there re-bills core and persona. MEMORY_AT=system puts it back.
 const memoryAt = process.env.MEMORY_AT ?? "message";
+// SESSION=resume: one SDK session per chat, resumed each message. fresh: a new session per message,
+// memory only. recent: a new session per message plus the last few exchanges as plain text.
+const sessionMode = process.env.SESSION ?? "resume";
 
 function systemPrompt(bot: Bot, botDir: string, memory: string) {
   const fill = (s: string) => s.replaceAll("{owner}", bot.owner).replaceAll("{today}", new Date().toDateString());
@@ -45,6 +48,8 @@ function systemPrompt(bot: Bot, botDir: string, memory: string) {
     .replace("{memory}", memory);
 }
 
+export type Exchange = { say: string; reply: string };
+
 export type Turn = {
   bot: Bot;
   botDir: string;
@@ -52,6 +57,7 @@ export type Turn = {
   memoryMode: string;
   slack: Slack | null; // null: real Slack
   sessionId?: string;
+  history?: Exchange[]; // earlier exchanges in this chat, for SESSION=recent
   prompt: string;
   emit: Emit;
   approve: Approve;
@@ -65,8 +71,16 @@ export async function runTurn(t: Turn) {
   const real = t.slack === null;
   const memory = knownBlock(t.memoryDir, t.memoryMode);
   const inMessage = memoryAt === "message";
+  const resume = sessionMode === "resume" ? t.sessionId : undefined;
+  const recent =
+    sessionMode === "recent" && t.history?.length
+      ? `<recent_chat>\nThe last messages of this chat:\n\n${t.history
+          .slice(-5)
+          .map((e) => `${t.bot.owner}: ${e.say}\nYou: ${e.reply.trim()}`)
+          .join("\n\n")}\n</recent_chat>\n\n`
+      : "";
   const run = query({
-    prompt: inMessage && !t.sessionId ? `<known>\n${memory}\n</known>\n\n${t.prompt}` : t.prompt,
+    prompt: (inMessage && !resume ? `<known>\n${memory}\n</known>\n\n` : "") + recent + t.prompt,
     options: {
       model: t.bot.model,
       effort: t.bot.effort as any,
@@ -90,7 +104,7 @@ export async function runTurn(t: Turn) {
         USER: process.env.USER,
         ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL, // set to capture requests (proxy.ts)
       },
-      resume: t.sessionId,
+      resume,
       includePartialMessages: true,
       canUseTool: async (name, input) => {
         if (real && name.startsWith("mcp__slack__") && !slackReads.has(name))

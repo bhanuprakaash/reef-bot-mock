@@ -57,6 +57,7 @@ async function play(sc: Scenario, n: number) {
       memoryMode,
       slack,
       sessionId,
+      history: steps.map((s) => ({ say: s.say, reply: s.reply })),
       prompt: step.say,
       emit: (e) => {
         if (e.type === "text") res.reply += e.text;
