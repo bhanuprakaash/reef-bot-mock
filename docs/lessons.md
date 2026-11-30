@@ -60,3 +60,7 @@ tests.
     prompt, where every change to `loops.md` re-billed core and persona. Nobody questioned it until a
     capture showed the cost. Write "X because <what we measured>; revisit when <a condition we can
     check>".
+15. **A check must test what the owner asked for, not a phrase a different answer can also hold.**
+    114's "by end of day" passed a message the bot rewrote from a note; the owner asked for the
+    draft. That made a new session per message look as good as a resumed one. Compare the outcome
+    with the thing asked for (the sent text with the draft).

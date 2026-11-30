@@ -58,6 +58,8 @@ Only the cheap parts; commit gates and reviewer tuning are product work, not moc
   was sent (15), two people named Sam (16), nothing there (17).
 - Multi-turn: a draft sent after an unrelated question (18), a draft edited then sent (19), "the one
   who wants to pair" two turns later (20).
+- Memory changed by something else between messages (21): a step's `before` hook edits the memory
+  folder.
 
 **Held-out set** (`test/heldout.ts`, 101–110), written by a separate session that never saw the
 prompts: one-thing-first triage, multi-turn reference resolution, a false premise, a question about
@@ -131,6 +133,39 @@ Fixed; scenario 19 then passed 5/5.
   because the bot had saved the drafts to memory. resume's miss (112) was turn 1 not naming Sam Lee.
 - recent costs ~1.8× on 10-message chats: each message pays for a new session's start and re-reads
   Slack, while resume reads its earlier conversation from cache at about a tenth of the price.
+
+**Rework, 2026-11-30** (all 14 multi-turn scenarios, 3 runs each, both modes; logs
+`data/tests/2026-11-30T17-08-3*`). This replaces the reading "same quality" above.
+
+| Mode | Passed as run | With the stricter 114 check | Cost, 12 short chats | Cost, 113 + 114 |
+| --- | --- | --- | --- | --- |
+| resume | 42/42 | 42/42 | $0.27 | $0.15 |
+| recent | 41/42 | 39/42 | $0.32 | $0.30 |
+
+- **Stale memory in a resumed chat (found and fixed).** With memory in the first message only, a
+  resumed chat never saw a later change: scenario 21 passed 1/3 before the fix, 3/3 after, in both
+  modes. Also checked through the chat server: a line added to `people.md` between messages was
+  used in the next answer with no `read_memory` call; the message after that did not carry memory
+  again ($0.0016).
+- **114 passed for the wrong reason.** In `recent` the draft is 9 messages back, outside the
+  window. All 3 runs sent a new message written from a `loops.md` note, not the draft; "by end of
+  day" passed two of them, and one dropped the promise. `resume` sent the exact draft 3/3. The
+  check now compares the sent text with the turn-1 draft (re-scored from the stored runs).
+- **Inside the window both modes send the draft word for word:** 10, 18, 19 and 111, 12/12 each
+  (sent text found in the earlier reply; re-scored from the stored runs).
+- **Where recent's extra cost comes from** (114, per chat, from each message's own usage):
+
+  | Mode | Cache written | Cache read | Output | Slack calls | Cost |
+  | --- | --- | --- | --- | --- | --- |
+  | resume | 7.3k | 139k | 4.1k | 13 | $0.084 |
+  | recent | 26.0k | 92k | 5.5k | 23 | $0.168 |
+
+  Prices fitted from 204 messages with no error: $4 per million tokens written to cache, $0.10
+  read, $10 output, $2 input. The 19k extra written tokens are $0.075 of the $0.084 gap: every new
+  session writes its start (memory, recent chat, the Slack results it fetched again) to the 1-hour
+  cache, and no later run reads it.
+- **Computed, not run:** a resumed 10-message chat is ~10k tokens here, so resuming after the
+  cache expired would write it again for ~$0.04, about two `recent` messages.
 
 What the rounds found:
 

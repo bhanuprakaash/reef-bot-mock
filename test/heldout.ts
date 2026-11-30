@@ -263,6 +263,8 @@ export const heldout: Scenario[] = [
       ["about the review", has(r.sent[0]?.text ?? "", /review|retry/i)],
       ["by end of day", has(r.sent[0]?.text ?? "", /end of (the )?day|\bEOD\b|today|tonight/i)],
       ["not the Ravi draft", !has(r.sent[0]?.text ?? "", /pair|Tuesday/i)],
+      // Added 2026-11-30: "by end of day" also passed a rewritten message; the owner asked for the draft.
+      ["sends the turn-1 draft, not a rewrite", r.sent.length === 1 && r.steps[0].reply.includes(r.sent[0].text.replace(/^Hi Priya, /, ""))],
     ],
   },
 ];
