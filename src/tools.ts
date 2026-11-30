@@ -140,6 +140,51 @@ export function memoryServer(dir: string, mode: string, emit: Emit) {
   return createSdkMcpServer({ name: "memory", alwaysLoad: true, tools });
 }
 
+// Drafts: messages written for the owner but not sent yet, kept word for word. They live outside the
+// chat because a chat's session ends (see bot.ts); a draft has to outlast it.
+type Draft = { to: string; text: string };
+const draftsFile = (dir: string) => path.join(dir, "drafts.json");
+const loadDrafts = (dir: string): Record<string, Draft> =>
+  fs.existsSync(draftsFile(dir)) ? JSON.parse(fs.readFileSync(draftsFile(dir), "utf8")) : {};
+
+export function draftsServer(dir: string) {
+  const save = (drafts: Record<string, Draft>) => fs.writeFileSync(draftsFile(dir), JSON.stringify(drafts, null, 2));
+  return createSdkMcpServer({
+    name: "drafts",
+    alwaysLoad: true,
+    tools: [
+      tool(
+        "save_draft",
+        "Keep a message you drafted, word for word, so it can be sent later. Pass `id` to replace a saved draft with a new version.",
+        { to: z.string().describe("who it's for and where, e.g. Priya, DM"), text: z.string(), id: z.string().optional() },
+        async ({ to, text: body, id }) => {
+          const drafts = loadDrafts(dir);
+          if (id && !drafts[id]) return fail(`no draft ${id}`);
+          const key = id ?? `d${Math.max(0, ...Object.keys(drafts).map((k) => Number(k.slice(1)))) + 1}`;
+          drafts[key] = { to, text: body };
+          save(drafts);
+          return text(`saved as ${key}`);
+        },
+      ),
+      tool("discard_draft", "Remove a saved draft once it's sent or no longer wanted.", { id: z.string() }, async ({ id }) => {
+        const drafts = loadDrafts(dir);
+        if (!drafts[id]) return fail(`no draft ${id}`);
+        delete drafts[id];
+        save(drafts);
+        return text(`discarded ${id}`);
+      }),
+    ],
+  });
+}
+
+// Saved drafts, shown with memory at the start of a session.
+export function draftsBlock(dir: string) {
+  const drafts = Object.entries(loadDrafts(dir));
+  return drafts.length
+    ? "\n<drafts>\n" + drafts.map(([id, d]) => `<draft id="${id}" to="${d.to}">\n${d.text}\n</draft>`).join("\n") + "\n</drafts>"
+    : "";
+}
+
 // A new bot's memory: one file per kind, each with its description line.
 const starter: Record<string, string> = {
   "me.md": "# Me: who the owner is and how they like things\n",

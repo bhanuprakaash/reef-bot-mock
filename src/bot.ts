@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { query, type PermissionResult } from "@anthropic-ai/claude-agent-sdk";
-import { knownBlock, memoryServer, slackServer, type Slack } from "./tools.ts";
+import { draftsBlock, draftsServer, knownBlock, memoryServer, slackServer, type Slack } from "./tools.ts";
 
 export type Bot = { name: string; owner: string; slackUser: string; model: string; effort: string; memoryMode: string };
 export type Emit = (e: Record<string, unknown>) => void;
@@ -80,7 +80,8 @@ export async function runTurn(t: Turn) {
   const log: any[] = [];
   let sessionId = t.sessionId;
   const real = t.slack === null;
-  const memory = knownBlock(t.memoryDir, t.memoryMode);
+  const loaded = () => knownBlock(t.memoryDir, t.memoryMode) + draftsBlock(t.memoryDir);
+  const memory = loaded();
   const inMessage = memoryAt === "message";
   const now = t.at ?? Date.now();
   const last = t.sessionId ? seen.get(t.sessionId) : undefined;
@@ -117,6 +118,7 @@ export async function runTurn(t: Turn) {
       mcpServers: {
         slack: real ? realSlackServer : slackServer(t.slack!, t.bot.slackUser),
         memory: memoryServer(t.memoryDir, t.memoryMode, t.emit),
+        drafts: draftsServer(t.memoryDir),
       },
       disallowedTools: real ? slackWrites : [],
       cwd: workDir,
@@ -157,6 +159,6 @@ export async function runTurn(t: Turn) {
     if (m.type === "result") result = m;
   }
   // After the turn, so the bot's own saves (already in the session as tool calls) aren't sent again.
-  if (sessionId) seen.set(sessionId, { memory: knownBlock(t.memoryDir, t.memoryMode), at: now, tokens });
+  if (sessionId) seen.set(sessionId, { memory: loaded(), at: now, tokens });
   return { sessionId, log, result, rolled: !!t.sessionId && !resume, tokens };
 }
