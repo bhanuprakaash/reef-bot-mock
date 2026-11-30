@@ -37,9 +37,14 @@ const needsApproval = new Set(["mcp__slack__send_message"]);
 // Memory starts a new session's first message, not the system prompt: the SDK caches the system prompt
 // as one block, so a memory change there re-bills core and persona. MEMORY_AT=system puts it back.
 const memoryAt = process.env.MEMORY_AT ?? "message";
-// SESSION=resume: one SDK session per chat, resumed each message. recent: a new session per message,
-// with memory and the last few exchanges as plain text. fresh: a new session per message, memory only.
-const sessionMode = process.env.SESSION ?? "resume";
+// SESSION=auto: resume the chat's SDK session while it is recent and small; otherwise start a new one
+// with memory and the last few exchanges as plain text. The others force one behaviour, to compare:
+// resume (always), recent (a new session per message), fresh (a new session per message, memory only).
+const sessionMode = process.env.SESSION ?? "auto";
+// The prompt cache lasts an hour: after that a resume re-pays for the whole transcript.
+const idleLimit = Number(process.env.ROLL_IDLE_MIN ?? 60) * 60_000;
+// Tokens sent on the session's last model call. A starting number: every call re-reads all of it.
+const sizeLimit = Number(process.env.ROLL_TOKENS ?? 40_000);
 
 function systemPrompt(bot: Bot, botDir: string, memory: string) {
   const fill = (s: string) => s.replaceAll("{owner}", bot.owner).replaceAll("{today}", new Date().toDateString());
@@ -50,9 +55,10 @@ function systemPrompt(bot: Bot, botDir: string, memory: string) {
 
 export type Exchange = { say: string; reply: string };
 
-// The memory each session last saw. Something else (a routine, another chat) can change memory while
-// a session sits idle; a resumed message then gets the new copy.
-const seen = new Map<string, string>();
+// What we know about each session: the memory it last saw (something else, a routine or another chat,
+// can change memory while it sits idle), when it last ran and how big it was. No record (a restart):
+// start a new session.
+const seen = new Map<string, { memory: string; at: number; tokens: number }>();
 
 export type Turn = {
   bot: Bot;
@@ -61,7 +67,8 @@ export type Turn = {
   memoryMode: string;
   slack: Slack | null; // null: real Slack
   sessionId?: string;
-  history?: Exchange[]; // earlier exchanges in this chat, for SESSION=recent
+  history?: Exchange[]; // earlier exchanges in this chat, for a new session
+  at?: number; // when this message arrived (default: now); tests move it to let time pass
   prompt: string;
   emit: Emit;
   approve: Approve;
@@ -75,9 +82,13 @@ export async function runTurn(t: Turn) {
   const real = t.slack === null;
   const memory = knownBlock(t.memoryDir, t.memoryMode);
   const inMessage = memoryAt === "message";
-  const resume = sessionMode === "resume" ? t.sessionId : undefined;
+  const now = t.at ?? Date.now();
+  const last = t.sessionId ? seen.get(t.sessionId) : undefined;
+  const live =
+    sessionMode === "resume" || (sessionMode === "auto" && !!last && now - last.at < idleLimit && last.tokens < sizeLimit);
+  const resume = live ? t.sessionId : undefined;
   const recent =
-    sessionMode === "recent" && t.history?.length
+    !resume && sessionMode !== "fresh" && t.history?.length
       ? `<recent_chat>\nThe last messages of this chat:\n\n${t.history
           .slice(-5)
           .map((e) => `${t.bot.owner}: ${e.say}\nYou: ${e.reply.trim()}`)
@@ -87,7 +98,7 @@ export async function runTurn(t: Turn) {
     ? ""
     : !resume
       ? `<known>\n${memory}\n</known>\n\n`
-      : seen.get(resume) !== memory
+      : last?.memory !== memory
         ? `<known>\nMemory changed since you last saw it. This copy replaces the earlier one:\n${memory}\n</known>\n\n`
         : "";
   const run = query({
@@ -128,8 +139,13 @@ export async function runTurn(t: Turn) {
   t.signal?.addEventListener("abort", () => run.interrupt().catch(() => {}));
 
   let result: any;
+  let tokens = 0;
   for await (const m of run) {
     log.push(m);
+    if (m.type === "assistant" && m.message.usage) {
+      const u = m.message.usage;
+      tokens = u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+    }
     if (m.type === "system" && m.subtype === "init") sessionId = m.session_id;
     if (m.type === "stream_event" && m.event.type === "content_block_delta" && m.event.delta.type === "text_delta")
       t.emit({ type: "text", text: m.event.delta.text });
@@ -141,6 +157,6 @@ export async function runTurn(t: Turn) {
     if (m.type === "result") result = m;
   }
   // After the turn, so the bot's own saves (already in the session as tool calls) aren't sent again.
-  if (sessionId) seen.set(sessionId, knownBlock(t.memoryDir, t.memoryMode));
-  return { sessionId, log, result };
+  if (sessionId) seen.set(sessionId, { memory: knownBlock(t.memoryDir, t.memoryMode), at: now, tokens });
+  return { sessionId, log, result, rolled: !!t.sessionId && !resume, tokens };
 }

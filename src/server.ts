@@ -19,7 +19,7 @@ const realSlack = process.env.SLACK === "real";
 const slack = realSlack ? null : loadSlack(path.join(root, "fixtures", "slack.json"));
 const sessions = new Map<string, { id: string; usd: number }>(); // thread id -> SDK session, its cost so far
 const approvals = new Map<string, (r: PermissionResult) => void>();
-const histories = new Map<string, Exchange[]>(); // thread id -> its exchanges, for SESSION=recent
+const histories = new Map<string, Exchange[]>(); // thread id -> its exchanges, for a new session
 
 async function chat(thread: string, prompt: string, emit: Emit, signal: AbortSignal) {
   const started = Date.now();

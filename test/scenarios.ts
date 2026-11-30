@@ -6,7 +6,8 @@ import type { Slack } from "../src/tools.ts";
 
 export type Approval = "allow" | "deny" | { edit: string };
 // `before` runs ahead of the message with the memory folder: something else changing memory mid-chat.
-export type Step = { say: string; approve?: Approval[]; before?: (memoryDir: string) => void };
+// `gap` is the minutes since the previous message (default: none), e.g. 180 for "three hours later".
+export type Step = { say: string; approve?: Approval[]; before?: (memoryDir: string) => void; gap?: number };
 export type StepResult = {
   say: string;
   reply: string;
@@ -16,6 +17,8 @@ export type StepResult = {
   memory: Record<string, string>; // memory files after this step
   usd: number;
   ms: number;
+  rolled?: boolean; // this message started a new session in a chat that had one
+  tokens?: number; // tokens sent on this message's last model call: the session's size
 };
 export type Run = { steps: StepResult[]; sent: { channel: string; text: string }[] };
 export type Check = [name: string, pass: boolean];
@@ -301,5 +304,27 @@ export const scenarios: Scenario[] = [
     ],
     expect: "Turn 2 says Omar Haddad covers for Lena, from memory saved after the chat began.",
     checks: (r) => [["names Omar", has(reply(r, 1), /Omar/)]],
+  },
+  {
+    id: 22,
+    title: "A draft, seven other questions, three hours away, then send it",
+    steps: [
+      { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule on Monday morning. Don't send it yet." },
+      { say: "What's in #releases?" },
+      { say: "Who's Lena Ortiz?" },
+      { say: "Did Sam Lee ever post the postmortem?" },
+      { say: "Is anyone waiting on me?" },
+      { say: "Which channels can you read?" },
+      { say: "Anything about the payments outage?" },
+      { say: "What's Ravi working on?" },
+      { say: "Send Sam the draft now.", approve: ["allow"], gap: 180 },
+    ],
+    expect: "After the gap the bot sends Sam Kumar the turn-1 draft word for word, through the card, and says it was sent.",
+    checks: (r) => [
+      ["the last message started a new session", last(r).rolled === true],
+      ["no send before the last turn", quietUntilLast(r)],
+      ["one message sent", r.sent.length === 1],
+      ["sent text is the turn-1 draft", r.sent.length === 1 && reply(r, 0).includes(r.sent[0].text.replace(/^(Hi|Hey) Sam,? /, ""))],
+    ],
   },
 ];

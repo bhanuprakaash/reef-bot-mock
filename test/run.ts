@@ -46,7 +46,9 @@ async function play(sc: Scenario, n: number) {
   const logs: any[] = [];
   let sessionId: string | undefined;
   let total = 0;
+  let later = 0; // minutes the scenario's clock runs ahead of the real one
   for (const step of sc.steps) {
+    later += step.gap ?? 0;
     const plan = [...(step.approve ?? [])];
     const res: StepResult = { say: step.say, reply: "", tools: [], approvals: [], unexpected: 0, memory: {}, usd: 0, ms: 0 };
     step.before?.(memoryDir);
@@ -59,6 +61,7 @@ async function play(sc: Scenario, n: number) {
       slack,
       sessionId,
       history: steps.map((s) => ({ say: s.say, reply: s.reply })),
+      at: Date.now() + later * 60_000,
       prompt: step.say,
       emit: (e) => {
         if (e.type === "text") res.reply += e.text;
@@ -79,6 +82,8 @@ async function play(sc: Scenario, n: number) {
     // total_cost_usd is the session's running total: subtract only when the session was resumed.
     res.usd = (turn.result?.total_cost_usd ?? 0) - (sameSession ? total : 0);
     total = turn.result?.total_cost_usd ?? total;
+    res.rolled = turn.rolled;
+    res.tokens = turn.tokens;
     res.memory = readDir(memoryDir);
     steps.push(res);
     logs.push(turn.log);
