@@ -72,9 +72,11 @@ async function play(sc: Scenario, n: number) {
         return { behavior: "deny", message: `${bot.owner} declined.` };
       },
     });
+    const sameSession = turn.sessionId === sessionId;
     sessionId = turn.sessionId;
     res.ms = Date.now() - started;
-    res.usd = (turn.result?.total_cost_usd ?? 0) - total;
+    // total_cost_usd is the session's running total: subtract only when the session was resumed.
+    res.usd = (turn.result?.total_cost_usd ?? 0) - (sameSession ? total : 0);
     total = turn.result?.total_cost_usd ?? total;
     res.memory = readDir(memoryDir);
     steps.push(res);

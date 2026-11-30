@@ -49,8 +49,8 @@ async function chat(thread: string, prompt: string, emit: Emit, signal: AbortSig
       });
     },
   });
-  // total_cost_usd is the session's running total; this reply's cost is the difference.
-  const usd = (result?.total_cost_usd ?? 0) - (prev?.usd ?? 0);
+  // total_cost_usd is the session's running total: subtract only when the session was resumed.
+  const usd = (result?.total_cost_usd ?? 0) - (sessionId === prev?.id ? prev.usd : 0);
   if (sessionId) sessions.set(thread, { id: sessionId, usd: result?.total_cost_usd ?? 0 });
   histories.set(thread, [...history, { say: prompt, reply }]);
   emit({ type: "done", ok: result?.subtype === "success", ms: Date.now() - started, usd, turns: result?.num_turns });

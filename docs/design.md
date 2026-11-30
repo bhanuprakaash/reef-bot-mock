@@ -58,15 +58,16 @@ subscription login, and shouldn't be rewritten): a billing line, "You are a Clau
 Anthropic's Claude Agent SDK.", the account email in a reminder, and an environment block (folder,
 OS, model, date). `CLAUDE_CODE_SIMPLE=1` (bare mode) needs an API key; untested.
 
-**Each message starts a new SDK session**, carrying memory and the last 5 exchanges of the chat as
-plain text (what the owner said and the bot's final replies, not tool results). This replaces one
-SDK session per chat, resumed forever. Measured 2026-11-30 ([testing.md](testing.md)): as good as
-resuming on every multi-turn scenario (45/45 each) and ~40% cheaper per message, because a resumed
-session carries every earlier tool result (whole Slack channels) into each model call. Memory alone
-is not enough: drafts live only in the chat, so draft-then-send failed 14 of 15 without the recent
-exchanges. Nothing needs compacting: state lives in memory, and the chat is re-read as text. It's
-the first step of the short-runs direction in issue #1. Revisit if a scenario needs something said
-more than 5 exchanges back, or a reply's work (a draft) stops being in the reply text.
+**A chat resumes its SDK session (default); a new session per message works but costs more.**
+Measured 2026-11-30 ([testing.md](testing.md)), `SESSION=recent` (a new session per message with
+memory and the last 5 exchanges as plain text) passed everything resume passed, including a draft
+sent 9 messages later (memory held it). But it cost about the same on 2–3 message chats and ~1.8×
+on 10-message chats: a resumed session reads its earlier conversation from cache at about a tenth
+of the price, while a new session pays for its start again and re-reads Slack. Memory alone
+(`SESSION=fresh`) is not enough: draft-then-send failed 14 of 15. Next to test, following the
+always-on post: resume while the cache is warm (it lasts an hour), and start a new session with the
+recent chat after a longer pause or when the session grows too long. That keeps the short-runs
+direction of issue #1 without paying more.
 
 Cost notes: `total_cost_usd` is the chat's running total, so a reply's cost is the difference.
 Caching across runs: the SDK caches tools and the system prompt for 1 hour, so a new session within

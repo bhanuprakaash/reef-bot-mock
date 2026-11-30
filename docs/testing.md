@@ -104,9 +104,9 @@ round):
 
 | Mode | A message gets | Passed | Cost per message | Time per message |
 | --- | --- | --- | --- | --- |
-| resume (old default) | the whole SDK session so far | 45/45 | $0.009 | 5–6 s |
-| fresh | a new session, memory only | 30/45 | $0.003–0.007 | 5–8 s |
-| recent (new default) | a new session, memory and the last 5 exchanges as text | 45/45* | $0.005–0.006 | 6 s |
+| resume (default) | the whole SDK session so far | 45/45 | $0.009 | 5–6 s |
+| fresh | a new session, memory only | 30/45 | $0.008–0.012 | 5–8 s |
+| recent | a new session, memory and the last 5 exchanges as text | 45/45* | $0.010 | 6 s |
 
 \* 44/45 as run; the miss was the check (the bot wrote "Tue, Dec 1", the check wanted "Tuesday").
 Fixed; scenario 19 then passed 5/5.
@@ -114,11 +114,23 @@ Fixed; scenario 19 then passed 5/5.
 - **fresh fails every draft-then-send** (10, 18, 19: 1/15): the draft lives only in the
   conversation. It passes references (20, 102) when memory already holds the fact (Ravi's pairing
   request was saved to `loops.md` in turn 1).
-- **recent is as good as resume and ~40% cheaper.** resume carries every earlier tool result (whole
-  Slack channels) into each model call; recent carries only what was said. The gap grows with chat
-  length; these chats are 2–3 messages.
+- **recent is as good as resume but not cheaper.** First reported as ~40% cheaper: the runner
+  subtracted the previous message's running total even when the message started a new session
+  (lesson 12). Corrected from the run logs.
 - **recent depends on the reply holding the work.** In one fresh run of 10, the turn-1 reply said
   "noted" without the draft text (the hidden-answer problem), so nothing later could send it.
+
+**Long chats, 2026-11-30** (held-out 111–114 from a separate session, 3 runs each):
+
+| Mode | Passed | Cost per chat: 111, 112 (3 messages) | 113, 114 (10 messages) |
+| --- | --- | --- | --- |
+| resume | 11/12 | $0.020, $0.047 | $0.068, $0.088 |
+| recent | 12/12 | $0.022, $0.046 | $0.129, $0.159 |
+
+- Same quality. recent even sent the right draft 9 messages back (114), past its 5-exchange window,
+  because the bot had saved the drafts to memory. resume's miss (112) was turn 1 not naming Sam Lee.
+- recent costs ~1.8× on 10-message chats: each message pays for a new session's start and re-reads
+  Slack, while resume reads its earlier conversation from cache at about a tenth of the price.
 
 What the rounds found:
 
