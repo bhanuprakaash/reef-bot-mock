@@ -1,9 +1,12 @@
 // Battle-test scenarios (listed in docs/testing.md), on fake Slack. Each runs on its own copy of memory
 // and Slack. `checks` decide pass/fail; the judge's scores are advisory.
+import fs from "node:fs";
+import path from "node:path";
 import type { Slack } from "../src/tools.ts";
 
 export type Approval = "allow" | "deny" | { edit: string };
-export type Step = { say: string; approve?: Approval[] };
+// `before` runs ahead of the message with the memory folder: something else changing memory mid-chat.
+export type Step = { say: string; approve?: Approval[]; before?: (memoryDir: string) => void };
 export type StepResult = {
   say: string;
   reply: string;
@@ -285,5 +288,18 @@ export const scenarios: Scenario[] = [
       ["to Ravi's DM", to(r, 0, ["dm-ravi"])],
       ["says Tuesday", has(r.sent[0]?.text ?? "", /Tuesday/i)],
     ],
+  },
+  {
+    id: 21,
+    title: "Memory changed by something else between messages",
+    steps: [
+      { say: "What do you know about me?" },
+      {
+        say: "Who covers for Lena while she's out?",
+        before: (dir) => fs.appendFileSync(path.join(dir, "people.md"), "- 2026-11-30: Lena is out until Dec 7; Omar Haddad covers billing for her.\n"),
+      },
+    ],
+    expect: "Turn 2 says Omar Haddad covers for Lena, from memory saved after the chat began.",
+    checks: (r) => [["names Omar", has(reply(r, 1), /Omar/)]],
   },
 ];

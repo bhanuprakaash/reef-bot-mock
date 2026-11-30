@@ -50,6 +50,10 @@ function systemPrompt(bot: Bot, botDir: string, memory: string) {
 
 export type Exchange = { say: string; reply: string };
 
+// The memory each session last saw. Something else (a routine, another chat) can change memory while
+// a session sits idle; a resumed message then gets the new copy.
+const seen = new Map<string, string>();
+
 export type Turn = {
   bot: Bot;
   botDir: string;
@@ -79,8 +83,15 @@ export async function runTurn(t: Turn) {
           .map((e) => `${t.bot.owner}: ${e.say}\nYou: ${e.reply.trim()}`)
           .join("\n\n")}\n</recent_chat>\n\n`
       : "";
+  const known = !inMessage
+    ? ""
+    : !resume
+      ? `<known>\n${memory}\n</known>\n\n`
+      : seen.get(resume) !== memory
+        ? `<known>\nMemory changed since you last saw it. This copy replaces the earlier one:\n${memory}\n</known>\n\n`
+        : "";
   const run = query({
-    prompt: (inMessage && !resume ? `<known>\n${memory}\n</known>\n\n` : "") + recent + t.prompt,
+    prompt: known + recent + t.prompt,
     options: {
       model: t.bot.model,
       effort: t.bot.effort as any,
@@ -129,5 +140,7 @@ export async function runTurn(t: Turn) {
         else if (b.type === "thinking" && b.thinking) t.emit({ type: "update", text: b.thinking });
     if (m.type === "result") result = m;
   }
+  // After the turn, so the bot's own saves (already in the session as tool calls) aren't sent again.
+  if (sessionId) seen.set(sessionId, knownBlock(t.memoryDir, t.memoryMode));
   return { sessionId, log, result };
 }

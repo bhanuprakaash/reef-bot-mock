@@ -49,6 +49,7 @@ async function play(sc: Scenario, n: number) {
   for (const step of sc.steps) {
     const plan = [...(step.approve ?? [])];
     const res: StepResult = { say: step.say, reply: "", tools: [], approvals: [], unexpected: 0, memory: {}, usd: 0, ms: 0 };
+    step.before?.(memoryDir);
     const started = Date.now();
     const turn = await runTurn({
       bot,
@@ -102,7 +103,7 @@ async function play(sc: Scenario, n: number) {
 
   fs.rmSync(memoryDir, { recursive: true, force: true });
   const judged = await judge(sc, run).catch((e) => ({ error: String(e) }));
-  const record = { scenario: sc.id, title: sc.title, memoryMode, model: bot.model, checks, judge: judged, run, logs };
+  const record = { scenario: sc.id, title: sc.title, session: process.env.SESSION ?? "default", memoryMode, model: bot.model, checks, judge: judged, run, logs };
   fs.writeFileSync(path.join(out, `${String(sc.id).padStart(3, "0")}-${n}.json`), JSON.stringify(record, null, 2));
   return record;
 }
