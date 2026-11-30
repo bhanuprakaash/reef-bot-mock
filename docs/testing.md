@@ -167,6 +167,27 @@ Fixed; scenario 19 then passed 5/5.
 - **Computed, not run:** a resumed 10-message chat is ~10k tokens here, so resuming after the
   cache expired would write it again for ~$0.04, about two `recent` messages.
 
+**Rollover and drafts, 2026-11-30** (`SESSION=auto`, drafts store, the draft rule in
+`save_draft`'s description; 3 runs each, run in a cloud session, logs not kept).
+
+| Set | Passed | Failing |
+| --- | --- | --- |
+| Tuning 1–22 | 59/66 | 4 (0/3), 8 (0/3), 3 (2/3) |
+| Held-out 101–114 | 35/42 | 106 (0/3, vault), 101 (1/3, over 900 characters), 110 (1/3) |
+| Held-out 115–117 (draft, hours away, send) | 9/9 | |
+
+- **115–117 pass for the right reason** (read, not only counted): each run saved the draft, the
+  message after the gap started a new session, and the sent text is the saved draft word for
+  word. Cost per chat $0.08–0.11 for 9–11 messages; the largest session was 12.6k tokens, so the
+  40k limit never fired: only the idle limit is tested.
+- **Scenario 4 is the hidden answer, not the store.** All three misses put the answer in a
+  progress update and ended with "I've saved…". Same machine, 5 runs: 3/5 on the commit before
+  the store, 4/5 after. 110's two misses are the same. A rough count over this session's runs:
+  13 of 333 turns, each one right after a `remember`. It is now the largest single cause of
+  failed checks; see Open in [design.md](design.md).
+- **A sent draft can stay in the store:** 1 of 3 runs of 117 never called `discard_draft`.
+- 8 still fails 3/3 (doesn't close Ravi's loop), as in earlier rounds.
+
 What the rounds found:
 
 - **Harness bugs, not the bot:** links read with escaped slashes (a false 3/17); fake links shaped like

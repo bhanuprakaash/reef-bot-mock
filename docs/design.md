@@ -84,8 +84,10 @@ session lasts only for a burst of it.
 - **Drafts have a store** (`drafts.json` beside memory, tools `save_draft` and `discard_draft`). A
   draft is the owner's text waiting to be sent, so it has to outlast the session word for word;
   without the store a rollover lost it (22, 115: 0 of 3; the bot said it had no draft or rewrote
-  one). The rule lives in the tool's description, not `core.md`: as a core paragraph it made the
-  bot report its saves in place of the answer (scenario 4: 1 of 5).
+  one); with it 22 and 115–117 pass 12 of 12. The rule lives in the tool's description, not
+  `core.md`, because tool how-to belongs with the tool. Not because of scenario 4: it loses its
+  answer to a progress update as often without the store (2 of 5) as with it (4 of 8).
+  Open: a sent draft isn't always discarded (1 of 3 runs of 117), so the send should remove it.
 - **A card is only shown for a send that can go.** The channel is checked before the approval
   card, so the owner never approves a send that then fails.
 - **Memory follows the stores too:** when memory or drafts change while a session sits idle (a
