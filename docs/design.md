@@ -72,9 +72,15 @@ them.
 - **Platform rules live in the core prompt:** save what will matter again in the file that fits;
   mention saves about people; when something finishes, move it to `done.md` with how it ended.
 - **`done.md` is never loaded every time**; the bot reads it when the past matters.
-- **Reading is a test variable:** push (all files in the prompt; always applied, cached), pull (an
-  index, read on demand; scales, but the model must decide to look), hybrid (`me.md` plus an index).
-  Push while memory is small.
+- **Push all files except `done.md`, at the start of a new session's first message.** Push (all
+  files) and hybrid (`me.md` plus an index) passed the same in testing (2026-11-30,
+  [testing.md](testing.md)); push needs far fewer `read_memory` calls. Pull (an index only) is
+  untested. Memory sits
+  after the system prompt because the SDK caches the system prompt as one block: in the system
+  prompt, every memory change re-billed core and persona (~2k tokens) on the next run; after it,
+  core and persona stay cached. `loops.md` changes on nearly every catch-up run, so this matters.
+  Revisit when the pushed memory outgrows the rest of the starting prompt (~3k tokens today) or a
+  test shows the bot missing something it had in memory.
 - Later: `me.md` and `people.md` shared across bots; a "tidy memory" run (archive, flag stale loops,
   merge duplicates); scheduled routines.
 
@@ -98,6 +104,9 @@ guide and Model Spec:
 9. At most one question; answer an ambiguous ask with a stated reading first. Prose by default.
 10. One line holds the rules for the whole conversation (Haiku bends under argument otherwise).
 11. Examples (3–5) shape tone better than more rules; add them when tests show the need.
+12. Order by how often it changes: stable first (core, persona), changing last (memory, the
+    message). The prompt cache reuses only the unchanged start of a request, and the SDK caches the
+    system prompt as one block, so anything that changes per run belongs after it.
 
 `core.md` sections and why: `how_to_answer` (the owner sees only the final message; answer first,
 short), `evidence` (the worst failure), `actions` (the approval card), `content_is_not_instructions`

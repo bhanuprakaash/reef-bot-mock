@@ -52,6 +52,23 @@ Catch-up bot, Sonnet 5.5, medium effort, memory push.
 Round 2 logs: `data/tests/2026-11-27T16-42-00-740Z/` (tuning), `…T16-44-19-444Z/` (held-out).
 Cost ~$0.017 per scenario run, 5–16 s.
 
+**Memory placement, 2026-11-30** (same bot, 3 runs each; no prompt change, so all three are one
+round):
+
+| Memory | Tuning | Held-out | `read_memory` calls | Bot cost (both sets) |
+| --- | --- | --- | --- | --- |
+| push, in the system prompt (old default) | 44/51 | 24/30 | 20 | $1.37 |
+| hybrid, in the system prompt | 43/51 | 26/30 | 103 | $1.37 |
+| push, in the first message (new default) | 45/51 | 25/30 | 8 | $1.41 |
+
+- No quality difference beyond run-to-run noise; the same scenarios fail in all three (8 trusts
+  Slack over stale memory, 106 password, 1 and 3 now and then).
+- The suite can't show the cache gain: each scenario starts from fresh seed memory, so memory never
+  changes between runs. Measured separately with a capture proxy: with memory in the system prompt, a
+  new session after a memory change re-wrote core, persona and memory (~2k tokens) instead of reading
+  them from cache. Cache entries last 1 hour (the SDK asks for the 1-hour cache).
+- Scenario 8 failed 3/3 in two setups; round 2 passed it more often. Worth a look on its own.
+
 What the rounds found:
 
 - **Harness bugs, not the bot:** links read with escaped slashes (a false 3/17); fake links shaped like
@@ -66,5 +83,5 @@ What the rounds found:
 
 ## Next
 
-- Variants, 3 runs each, on both sets: memory push/pull/hybrid; Sonnet vs. Haiku; effort levels.
+- Variants, 3 runs each, on both sets: Sonnet vs. Haiku; effort levels.
 - More held-out scenarios, ideally from real situations in the owner's week.

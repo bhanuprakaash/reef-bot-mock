@@ -50,3 +50,11 @@ tests.
     difference. We once called a $0.02 reply "$0.23".
 13. **Tests never touch real memory.** A smoke test once wrote fake-Slack loops into the real
     `loops.md`. Tests use a temp copy; the runner hashes real memory before and after.
+
+## Writing decisions
+
+14. **A decision carries its measured reason and when to revisit it.** "Push while memory is small"
+    had neither: no number for "small", and no mention that memory sat inside the cached system
+    prompt, where every change to `loops.md` re-billed core and persona. Nobody questioned it until a
+    capture showed the cost. Write "X because <what we measured>; revisit when <a condition we can
+    check>".

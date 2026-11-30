@@ -34,11 +34,15 @@ const realSlackServer = {
 };
 const needsApproval = new Set(["mcp__slack__send_message"]);
 
-function systemPrompt(bot: Bot, botDir: string, memoryDir: string, memoryMode: string) {
+// Memory starts a new session's first message, not the system prompt: the SDK caches the system prompt
+// as one block, so a memory change there re-bills core and persona. MEMORY_AT=system puts it back.
+const memoryAt = process.env.MEMORY_AT ?? "message";
+
+function systemPrompt(bot: Bot, botDir: string, memory: string) {
   const fill = (s: string) => s.replaceAll("{owner}", bot.owner).replaceAll("{today}", new Date().toDateString());
   return fill(fs.readFileSync(path.join(root, "core.md"), "utf8"))
     .replace("{persona}", fill(fs.readFileSync(path.join(botDir, "persona.md"), "utf8")).trim())
-    .replace("{memory}", knownBlock(memoryDir, memoryMode));
+    .replace("{memory}", memory);
 }
 
 export type Turn = {
@@ -59,13 +63,17 @@ export async function runTurn(t: Turn) {
   const log: any[] = [];
   let sessionId = t.sessionId;
   const real = t.slack === null;
+  const memory = knownBlock(t.memoryDir, t.memoryMode);
+  const inMessage = memoryAt === "message";
   const run = query({
-    prompt: t.prompt,
+    prompt: inMessage && !t.sessionId ? `<known>\n${memory}\n</known>\n\n${t.prompt}` : t.prompt,
     options: {
       model: t.bot.model,
       effort: t.bot.effort as any,
       thinking: { type: "adaptive" },
-      systemPrompt: systemPrompt(t.bot, t.botDir, t.memoryDir, t.memoryMode),
+      systemPrompt: inMessage
+        ? systemPrompt(t.bot, t.botDir, "").replace(/\s*<known>\s*<\/known>\s*$/, "\n")
+        : systemPrompt(t.bot, t.botDir, memory),
       title: "chat", // our own title: stops the SDK's extra title-generation call
       tools: [],
       settingSources: [],
