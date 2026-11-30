@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { query, type PermissionResult } from "@anthropic-ai/claude-agent-sdk";
-import { draftsBlock, draftsServer, knownBlock, memoryServer, slackServer, type Slack } from "./tools.ts";
+import { draftsBlock, draftsServer, findChannel, knownBlock, memoryServer, slackServer, type Slack } from "./tools.ts";
 
 export type Bot = { name: string; owner: string; slackUser: string; model: string; effort: string; memoryMode: string };
 export type Emit = (e: Record<string, unknown>) => void;
@@ -134,6 +134,9 @@ export async function runTurn(t: Turn) {
         if (real && name.startsWith("mcp__slack__") && !slackReads.has(name))
           return { behavior: "deny", message: "Slack is read-only in this test." };
         if (!needsApproval.has(name)) return { behavior: "allow", updatedInput: input };
+        // A card is only for a send that can go: the owner shouldn't approve one that then fails.
+        if (!real && !findChannel(t.slack!, String(input.channel)))
+          return { behavior: "deny", message: `channel_not_found: ${input.channel}. Look it up with list_channels.` };
         return t.approve(name.replace(/^mcp__\w+__/, ""), input);
       },
     },

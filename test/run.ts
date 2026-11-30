@@ -43,6 +43,8 @@ async function play(sc: Scenario, n: number) {
   const seeded = Object.values(readDir(memoryDir)).join("\n");
 
   const steps: StepResult[] = [];
+  const sent: Run["sent"] = []; // in the order they were sent
+  const counted = new Set(original);
   const logs: any[] = [];
   let sessionId: string | undefined;
   let total = 0;
@@ -82,6 +84,12 @@ async function play(sc: Scenario, n: number) {
     // total_cost_usd is the session's running total: subtract only when the session was resumed.
     res.usd = (turn.result?.total_cost_usd ?? 0) - (sameSession ? total : 0);
     total = turn.result?.total_cost_usd ?? total;
+    for (const c of Object.values(slack.channels))
+      for (const m of c.messages)
+        if (!counted.has(m)) {
+          counted.add(m);
+          sent.push({ channel: c.name, text: m.text });
+        }
     res.rolled = turn.rolled;
     res.tokens = turn.tokens;
     res.memory = readDir(memoryDir);
@@ -89,9 +97,6 @@ async function play(sc: Scenario, n: number) {
     logs.push(turn.log);
   }
 
-  const sent = Object.values(slack.channels).flatMap((c) =>
-    c.messages.filter((m) => !original.has(m)).map((m) => ({ channel: c.name, text: m.text })),
-  );
   const run: Run = { steps, sent };
 
   // Every link in a reply must come from a tool result or the seeded memory.
