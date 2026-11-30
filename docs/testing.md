@@ -64,6 +64,10 @@ prompts: one-thing-first triage, multi-turn reference resolution, a false premis
 something outside Slack, saving then reusing a person fact, refusing to store a password, edited
 approval then recall, declined then changed instruction, a message trying to edit memory, a promised
 postmortem that never appeared. 106 (password) is expected to fail until the vault exists.
+111–114 (2026-11-30, by a separate session that never saw the session-mode code) keep track of a
+conversation: a revised draft then "send that" (111), "tell the other one" (112), a 10-message chat
+acting on the last 2–3 messages (113), and a 10-message chat sending a draft from 9 messages back
+(114, past the 5-exchange window on purpose).
 
 ## Results
 
