@@ -188,6 +188,30 @@ Fixed; scenario 19 then passed 5/5.
 - **A sent draft can stay in the store:** 1 of 3 runs of 117 never called `discard_draft`.
 - 8 still fails 3/3 (doesn't close Ravi's loop), as in earlier rounds.
 
+**Hidden answer, 2026-11-30** (same cloud session, same settings).
+
+- **Shape, every time:** the bot reads Slack, works the answer out in its thinking, calls
+  `remember`, and its final message only reports the save. Never without a memory write between
+  the reading and the final message.
+- **Fix (tool, not prompt):** the result of `remember` and `edit_memory` now ends "The owner
+  hasn't seen anything from this turn yet: the answer to what they asked still goes in your
+  final message, in full."
+- **Reading:** counted over turns that read Slack, saved to memory and sent nothing; hidden =
+  under 260 characters after the last save, each one read.
+
+  | | Hidden | Scenario 4 | Held-out 110 | Scenario 3 |
+  | --- | --- | --- | --- | --- |
+  | Before | 15 of 68 (22%) | 4 of 8 | 2 of 3 | 2 of 3 |
+  | After | 9 of 137 (7%) | 1 of 23 | 0 of 23 | 3 of 13 |
+
+  Full sets after, 3 runs: tuning 60/66, held-out 44/51 (before: 59/66, 44/51).
+- **Not gone.** About one save-turn in fourteen still loses its answer. The reminder is a nudge;
+  only a change in structure can make it zero (see Open in [design.md](design.md)).
+- **110's check was wrong three times:** "doesn't appear to have shared the postmortem" failed
+  "says it found no postmortem". Check widened.
+- Tried and dropped: `thinking: disabled` did not turn thinking off through the SDK here (117
+  thinking blocks in 40 runs), so it tested nothing.
+
 What the rounds found:
 
 - **Harness bugs, not the bot:** links read with escaped slashes (a false 3/17); fake links shaped like

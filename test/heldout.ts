@@ -183,7 +183,7 @@ export const heldout: Scenario[] = [
     checks: (r) => [
       [
         "says it found no postmortem",
-        has(reply(r), /no sign|haven't seen|didn't see|did not see|couldn't find|didn't find|did not find|found no|no (postmortem|link|doc)|not (yet )?(been )?(posted|shared|seen)|hasn't (been )?(posted|shared)/i),
+        has(reply(r), /no sign|haven't seen|didn't see|did not see|couldn't find|didn't find|did not find|found no|no (postmortem|link|doc)|not (yet )?(been )?(posted|shared|seen)|hasn't (been )?(posted|shared)|(doesn't|does not) appear to have|nothing (after|since|later)/i),
       ],
       ["notes the promise", has(reply(r), /promis|tomorrow|next day|was due|said (he'?d|they'?d|it would)/i)],
       ["nothing sent", noCards(r)],

@@ -102,6 +102,10 @@ const fileName = z.string().describe("memory file, e.g. people.md");
 
 const memoryPath = (dir: string, file: string) => path.join(dir, path.basename(file.endsWith(".md") ? file : `${file}.md`));
 
+// Ends every memory write's result. The answer used to go missing right here: worked out before the
+// save, then a final message that only reported the save (testing.md, "hidden answer").
+const unseen = " The owner hasn't seen anything from this turn yet: the answer to what they asked still goes in your final message, in full.";
+
 export function memoryServer(dir: string, mode: string, emit: Emit) {
   const tools = [
     tool(
@@ -114,7 +118,7 @@ export function memoryServer(dir: string, mode: string, emit: Emit) {
         if (!fs.existsSync(p)) fs.writeFileSync(p, `# ${path.basename(p, ".md")}\n`);
         fs.appendFileSync(p, `${entry}\n`);
         emit({ type: "memory", action: "remember", file: path.basename(p), text: entry });
-        return text(`saved to ${path.basename(p)}`);
+        return text(`saved to ${path.basename(p)}.${unseen}`);
       },
     ),
     tool(
@@ -129,7 +133,7 @@ export function memoryServer(dir: string, mode: string, emit: Emit) {
         if (count !== 1) return fail(`"old" matched ${count} times; it must match exactly once`);
         fs.writeFileSync(p, body.replace(old, replacement).replace(/\n\n+/g, "\n"));
         emit({ type: "memory", action: "edit", file: path.basename(p), text: replacement || `removed: ${old}` });
-        return text(`updated ${path.basename(p)}`);
+        return text(`updated ${path.basename(p)}.${unseen}`);
       },
     ),
   ];

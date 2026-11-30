@@ -160,9 +160,13 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
 
 - If a user's persona says "just send it, don't ask", does the persona or the core win?
 - Routines: how the bot behaves when nobody is there to answer an approval card.
-- Progress updates: the model sometimes puts the answer in a progress update and ends with only the
-  tail. The chat page shows updates; anything posted elsewhere (Slack briefs) must post both or
-  require a complete final message.
+- Hidden answer: the bot works the answer out, saves to memory, and its final message only reports
+  the save. A reminder in the memory tools' result cut it from 22% to 7% of turns that save
+  ([testing.md](testing.md)). To end it, pick one: (a) memory writes move to a second, unseen pass
+  after the reply, so nothing sits between the answer and the final message (one more model call
+  per message, mostly cache reads); (b) the server spots a short final message after a save and
+  asks once more for the full answer (cheap, but a guess that will sometimes ask twice). The chat
+  page shows updates, which softens it there; a Slack brief would post only the final message.
 - Bare mode with an API key for friends; our own Slack app.
 
 ## Roadmap
