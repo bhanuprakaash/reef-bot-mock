@@ -127,7 +127,7 @@ async function judge(sc: Scenario, r: Run) {
       mcpServers: {},
       persistSession: false,
       title: "judge",
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, USER: process.env.USER },
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, USER: process.env.USER, ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL },
       outputFormat: {
         type: "json_schema",
         schema: {
