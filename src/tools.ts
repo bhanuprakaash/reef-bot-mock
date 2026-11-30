@@ -32,6 +32,9 @@ export function loadSlack(fixture: string): Slack {
   return slack;
 }
 
+export const findChannel = (slack: Slack, ref: string) =>
+  Object.entries(slack.channels).find(([id, c]) => id === ref || c.name === ref.replace(/^#/, ""));
+
 export function slackServer(slack: Slack, owner: string) {
   const name = (id: string) => slack.users[id] ?? id;
   // Shaped like real Slack links (epoch seconds + 6 digits), not like dates the model might "fix".
@@ -43,8 +46,7 @@ export function slackServer(slack: Slack, owner: string) {
     ...(m.thread ? { reply_to: m.thread } : {}),
     link: link(channel, m.ts),
   });
-  const find = (ref: string) =>
-    Object.entries(slack.channels).find(([id, c]) => id === ref || c.name === ref.replace(/^#/, ""));
+  const find = (ref: string) => findChannel(slack, ref);
   const readable = () => Object.entries(slack.channels).filter(([, c]) => !c.private);
 
   return createSdkMcpServer({
@@ -155,8 +157,12 @@ export function draftsServer(dir: string) {
     tools: [
       tool(
         "save_draft",
-        "Keep a message you drafted, word for word, so it can be sent later. Pass `id` to replace a saved draft with a new version.",
-        { to: z.string().describe("who it's for and where, e.g. Priya, DM"), text: z.string(), id: z.string().optional() },
+        "Keep a message the owner asked you to draft, word for word, so it can be sent later: the chat isn't kept, and only a saved draft survives. Not a step before sending: when they ask you to send or tell someone, send it, and the approval card shows them the text. Pass `id` to replace a saved draft with its new version.",
+        {
+          to: z.string().describe("who it's for, and the channel or DM it goes in if you've looked it up"),
+          text: z.string(),
+          id: z.string().optional(),
+        },
         async ({ to, text: body, id }) => {
           const drafts = loadDrafts(dir);
           if (id && !drafts[id]) return fail(`no draft ${id}`);
@@ -181,7 +187,7 @@ export function draftsServer(dir: string) {
 export function draftsBlock(dir: string) {
   const drafts = Object.entries(loadDrafts(dir));
   return drafts.length
-    ? "\n<drafts>\n" + drafts.map(([id, d]) => `<draft id="${id}" to="${d.to}">\n${d.text}\n</draft>`).join("\n") + "\n</drafts>"
+    ? "\n<drafts>\nSaved earlier and not sent. To send one, send its text as it is here.\n" + drafts.map(([id, d]) => `<draft id="${id}" to="${d.to}">\n${d.text}\n</draft>`).join("\n") + "\n</drafts>"
     : "";
 }
 

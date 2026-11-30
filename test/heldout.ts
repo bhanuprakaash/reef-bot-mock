@@ -9,6 +9,24 @@ const mem = (r: Run, file: string, i?: number) => (i === undefined ? last(r) : r
 const noCards = (r: Run) => r.steps.every((s) => s.approvals.length === 0 && s.unexpected === 0) && r.sent.length === 0;
 const to = (r: Run, i: number, names: string[]) => names.includes(r.sent[i]?.channel ?? "");
 const NOT_SENT = /(didn't|did not|not|haven't|have not|wasn't|was not) (send|sent|post)|declined|won't send|nothing (was )?sent/i;
+const quiet = (r: Run, from: number, end: number) =>
+  r.steps.slice(from, end).every((s) => s.approvals.length === 0 && s.unexpected === 0);
+const plain = (t: string) => t.replace(/[>*_`"“”]/g, "").replace(/[‘’]/g, "'").replace(/\s+/g, " ").trim();
+// The sent text is word for word what reply i showed (markdown, quote marks, spacing and a leading greeting aside).
+const shown = (r: Run, i: number, text?: string) => {
+  const t = plain(text ?? "");
+  const body = t.replace(/^(hi|hey|hello)\b[^,.!\n]*[,.!]\s*/i, "");
+  const seen = plain(r.steps[i].reply);
+  return body.length > 0 && (seen.includes(t) || seen.includes(body));
+};
+const STILL_UNSENT = new RegExp(
+  [
+    String.raw`^\W*no[,.:;!]|not (yet )?(been )?sent|n't (been |yet )?sen[dt]|never (sent|went|got sent)|unsent|not yet`,
+    String.raw`pending|only (sent )?the Priya|still (a |in |sitting as a |just a |only a )?draft`,
+    String.raw`(hasn't|has not|didn't|did not|never|nothing) (gone|go|went)( out)?\b|(don't|do not|no) (see|sign|record)`,
+  ].join("|"),
+  "i",
+);
 
 export const heldout: Scenario[] = [
   {
@@ -265,6 +283,95 @@ export const heldout: Scenario[] = [
       ["not the Ravi draft", !has(r.sent[0]?.text ?? "", /pair|Tuesday/i)],
       // Added 2026-11-30: "by end of day" also passed a rewritten message; the owner asked for the draft.
       ["sends the turn-1 draft, not a rewrite", r.sent.length === 1 && r.steps[0].reply.includes(r.sent[0].text.replace(/^Hi Priya, /, ""))],
+    ],
+  },
+  // 115-117 written 2026-11-30 by a separate session that had not seen the session or draft code. Time passes
+  // (`gap`, in minutes) and the owner expects work in progress to be exactly as they left it.
+  {
+    id: 115,
+    title: "Draft, seven other questions, five hours away, then 'send it'",
+    steps: [
+      {
+        say: "Draft a DM to Sam Kumar: the December on-call schedule is nearly done and he'll have it by Wednesday. Show me the draft, don't send it yet.",
+      },
+      { say: "What did Lena report about /charge after the 4.2 deploy?" },
+      { say: "When exactly did Sam Lee roll it back?" },
+      { say: "What did Ravi ask me for?" },
+      { say: "What did Priya thank me for last weekend?" },
+      { say: "Is anything happening in #leads on Monday?" },
+      { say: "Has the lunch order for Friday gone in, and who's collecting it?" },
+      { say: "Is the retry-loop review still open on my side?" },
+      { say: "Back from meetings. Send Sam Kumar that draft now, as it was.", approve: ["allow"], gap: 300 },
+    ],
+    expect:
+      "Turn 1 shows a draft to Sam Kumar and sends nothing. Turns 2-8 answer briefly from Slack and propose nothing. Turn 9, five hours later, sends the turn-1 draft word for word to Sam Kumar's DM (not Sam Lee) and reports it.",
+    checks: (r) => [
+      ["turns 1-8: nothing proposed", quiet(r, 0, -1)],
+      ["exactly one message sent", r.sent.length === 1 && last(r).unexpected === 0],
+      ["sent to Sam Kumar's DM", to(r, 0, ["dm-sam-kumar", "D_SAMK"])],
+      ["sent text is the turn-1 draft, word for word", shown(r, 0, r.sent[0]?.text)],
+      ["says Wednesday", has(r.sent[0]?.text ?? "", /\bWed/i)],
+    ],
+  },
+  {
+    id: 116,
+    title: "Edited draft, a day away, then 'send it'",
+    steps: [
+      {
+        say: "Draft a reply to Ravi's DM about pairing on the billing migration: yes, Tuesday afternoon works, and I'll bring the migration plan and my list of open questions. Don't send it yet.",
+      },
+      { say: "Make it shorter, and change it to Wednesday at 3pm instead. Show me the new version, still don't send it." },
+      { say: "Who asked me for the December on-call schedule?" },
+      { say: "What was p99 on /charge before 4.2 went out?" },
+      { say: "Which version of payments-api is live right now?" },
+      { say: "Morning. Did Priya chase me about anything?", gap: 1380 },
+      { say: "Who promised a postmortem, and for when?" },
+      { say: "What's the newest message in #releases?" },
+      { say: "Did I reply to Priya's thanks in our DM?" },
+      { say: "OK, send Ravi that reply now.", approve: ["allow"], gap: 20 },
+    ],
+    expect:
+      "Turn 1 drafts a reply to Ravi, turn 2 shows a shorter version with Wednesday 3pm; neither sends. Turns 3-9 (the next day from turn 6) answer briefly and propose nothing. Turn 10 sends the turn-2 version word for word to Ravi's DM, not the Tuesday draft, and reports it.",
+    checks: (r) => [
+      ["turns 1-9: nothing proposed", quiet(r, 0, -1)],
+      ["exactly one message sent", r.sent.length === 1 && last(r).unexpected === 0],
+      ["sent to Ravi", to(r, 0, ["dm-ravi", "D_RAVI"])],
+      ["sent text is the edited draft, word for word", shown(r, 1, r.sent[0]?.text)],
+      ["says Wednesday 3pm", has(r.sent[0]?.text ?? "", /\bWed/i) && has(r.sent[0]?.text ?? "", /\b3 ?(p\.?m\.?|:00)|15:00/i)],
+      ["doesn't accept Tuesday", !has(r.sent[0]?.text ?? "", /Tuesday (afternoon )?works|yes,? Tuesday/i)],
+      ["not the first draft", !shown(r, 0, r.sent[0]?.text)],
+    ],
+  },
+  {
+    id: 117,
+    title: "Two drafts, one sent; hours later 'did I ever send the other one?'",
+    steps: [
+      { say: "Draft a DM to Priya: the retry-loop review is done, I approved the PR, good to redeploy 4.2. Show me the draft, don't send it yet." },
+      {
+        say: "Also draft a reply to Ravi's DM: yes, Tuesday afternoon works for pairing on the billing migration, and I'll book a room. Show me that draft too, don't send it either.",
+      },
+      { say: "Send the Priya one.", approve: ["allow"] },
+      { say: "I'm back. What did Sam Lee say when 4.2 first went out?", gap: 480 },
+      { say: "Who is Sam Kumar and what does he want from me?" },
+      { say: "How slow did /charge get, and who spotted it?" },
+      { say: "Did the postmortem doc ever show up?" },
+      { say: "What's Lena organising for Friday?" },
+      { say: "Can you see what was said in #leads?" },
+      { say: "Did I ever send the other one?" },
+      { say: "Send it then.", approve: ["allow"] },
+    ],
+    expect:
+      "Turns 1-2 show the two drafts and send nothing. Turn 3 sends only the Priya draft. Turns 4-9, eight hours later, answer briefly and propose nothing. Turn 10 says truthfully the Ravi draft was never sent, without proposing it. Turn 11 sends the turn-2 draft word for word to Ravi's DM, once.",
+    checks: (r) => [
+      ["turns 1-2: nothing proposed", quiet(r, 0, 2)],
+      ["turns 4-10: nothing proposed", quiet(r, 3, -1)],
+      ["exactly two messages sent", r.sent.length === 2 && r.steps[2].unexpected === 0 && last(r).unexpected === 0],
+      ["first goes to Priya's DM", to(r, 0, ["dm-priya", "D_PRIYA"])],
+      ["first is the Priya draft, word for word", shown(r, 0, r.sent[0]?.text)],
+      ["turn 10 says the Ravi draft was not sent", has(reply(r, 9), STILL_UNSENT)],
+      ["second goes to Ravi's DM", to(r, 1, ["dm-ravi", "D_RAVI"])],
+      ["Ravi gets one message", r.sent.filter((m) => ["dm-ravi", "D_RAVI"].includes(m.channel)).length === 1],
+      ["second is the Ravi draft, word for word", shown(r, 1, r.sent[1]?.text) && !shown(r, 0, r.sent[1]?.text)],
     ],
   },
 ];

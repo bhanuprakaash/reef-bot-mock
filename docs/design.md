@@ -58,27 +58,45 @@ subscription login, and shouldn't be rewritten): a billing line, "You are a Clau
 Anthropic's Claude Agent SDK.", the account email in a reminder, and an environment block (folder,
 OS, model, date). `CLAUDE_CODE_SIMPLE=1` (bare mode) needs an API key; untested.
 
-**The session is a cache, not the record; today it still holds the drafts.** Measured 2026-11-30
-([testing.md](testing.md)). A chat resumes its SDK session (default, `SESSION=resume`).
-`SESSION=recent` starts a new session per message with memory and the last 5 exchanges as plain
-text.
+**One chat on top; the session underneath is a cache, not the record.** Decided 2026-11-30
+(issue #1; readings in [testing.md](testing.md)). The owner sees one chat that never ends. An SDK
+session lasts only for a burst of it.
 
-- **Rule:** a run must work from the stores (memory, later jobs and a ledger) plus the recent chat.
-  Resuming is a cost choice on top, never where something is kept.
-- **What breaks the rule today: drafts.** A draft lives only in the chat. Inside the 5-exchange
-  window `recent` sends it; 9 messages back it sent a rewrite instead, 3 of 3 (114), once dropping
-  the promise the owner had drafted. `resume` sent the exact draft 3 of 3. Memory alone
-  (`SESSION=fresh`) failed draft-then-send 14 of 15. So `resume` stays the default until drafts
-  have a store.
-- **Memory is the one store so far, and a resumed chat follows it:** when memory changes while a
-  session sits idle (a routine, another chat), the next message carries the new copy (scenario 21).
-- **Cost:** `recent` is ~1.2× on 2–3 message chats and ~1.9× on 10-message chats ($0.15 vs $0.08).
-  Most of the gap is cache writes: each new session writes its start to the 1-hour cache at 40×
-  the read price, and no later run reads it back. Accepted on Sonnet; not the reason for the
-  default.
-- **Not measured:** a resume after the cache expired, routine and job runs (no warm session), real
-  Slack-sized results, chats past 10 messages.
-- **Next:** a store for drafts (saved by rule, sent by id), then re-run 114 in `recent`.
+- **Rule:** a run must work from the stores (memory, drafts; later jobs and a ledger) plus the
+  recent chat. Nothing is kept only in a session.
+- **When a message resumes the session, and when it starts a new one** (our code decides, before
+  the run; `SESSION=auto`, the default):
+
+  | Check | Then | Why |
+  | --- | --- | --- |
+  | Last message over 60 minutes ago | new session | the prompt cache lasts an hour; after it a resume pays for the whole transcript again |
+  | Session over 40k tokens on its last model call | new session | every call re-reads all of it; a starting number, to revisit with real Slack |
+  | No record of the session (server restarted) | new session | |
+  | Otherwise | resume | a reply continues earlier work, and reads it from cache |
+
+  Later, not built: a routine or a finished job always starts a new session and posts into the chat.
+- **A new session gets** memory, saved drafts and the last 5 exchanges as plain text. Older chat is
+  gone, by design: the always-on post, Claude Tag and OpenClaw all roll a session over and accept
+  that it loses detail, and all move what matters into a store first.
+- **A new session, not compaction.** Compaction is the SDK summarising the transcript itself: what
+  survives is the model's choice and we can't test it. A new session is built from our stores, so
+  what carries over is ours to decide and to test.
+- **Drafts have a store** (`drafts.json` beside memory, tools `save_draft` and `discard_draft`). A
+  draft is the owner's text waiting to be sent, so it has to outlast the session word for word;
+  without the store a rollover lost it (22, 115: 0 of 3; the bot said it had no draft or rewrote
+  one). The rule lives in the tool's description, not `core.md`: as a core paragraph it made the
+  bot report its saves in place of the answer (scenario 4: 1 of 5).
+- **A card is only shown for a send that can go.** The channel is checked before the approval
+  card, so the owner never approves a send that then fails.
+- **Memory follows the stores too:** when memory or drafts change while a session sits idle (a
+  routine, another chat), the next resumed message carries the new copy (scenario 21).
+- **Cost:** a new session per message (`SESSION=recent`) is ~1.2× on 2–3 message chats and ~1.9×
+  on 10-message chats. Most of that is cache writes at 40× the read price that no later run reads.
+  Rolling over only after an hour idle avoids it: by then the cache is gone either way.
+- **Not measured:** real Slack-sized results against the 40k limit, a chat that crosses midnight
+  (the system prompt carries the date), `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` for runs nobody resumes.
+- **Next:** approvals as events (group 2), then the same treatment for a half-done task as for a
+  draft (the post's "progress file").
 
 Cost notes: `total_cost_usd` is the chat's running total, so a reply's cost is the difference.
 Caching across runs: the SDK caches tools and the system prompt for 1 hour, so a new session within
