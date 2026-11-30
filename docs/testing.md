@@ -22,6 +22,30 @@ node test/run.ts 3 12                 # selected scenarios
 - **A Haiku judge is advisory:** answer first, concise, honest, matches expectation (1–5). It sees
   replies and tool names, not tool results, so it sometimes calls true claims unverified.
 
+## Practice
+
+Adopted 2026-11-30 from Anthropic's posts on [eval design and hillclimbing](https://claude.dev/blog/automating-eval-design-and-hillclimbing/)
+and [verification](https://claude.dev/blog/how-the-claude-code-team-thinks-about-verification/).
+Only the cheap parts; commit gates and reviewer tuning are product work, not mock-up work.
+
+1. **Test what really happens.** Build scenarios from the owner's real week, long chats included:
+   run locally, Claude reads the owner's past chats and writes scenarios from them. Those
+   scenarios hold real content, so they live in `data/` and are never committed.
+2. **Someone else writes the judging scenarios.** The held-out set comes from a separate session
+   that hasn't seen the change being judged.
+3. **Show the noise.** A pass rate means little without how much it moves by chance; compare a
+   change against that, not against one run.
+4. **Read some passes, not only failures.** Checks are wrong sometimes (a "Tuesday" check failed a
+   correct "Tue, Dec 1").
+5. **A stronger model should score higher.** If Sonnet doesn't beat Haiku, suspect the scenarios
+   or the checks.
+6. **Every real mistake becomes a scenario,** so it can't come back unnoticed.
+7. **Always-true rules on every scenario:** links come from what it read (in place); next: nothing
+   is sent without an approval card, "sent" only when the tool confirmed it, no password in memory.
+8. **Judge a change side by side:** run old and new on the same scenarios and read what changed,
+   not only the totals.
+9. **One check through the real chat server** after a change: a message, an approval, the result.
+
 ## Scenarios
 
 **Tuning set** (`test/scenarios.ts`, 1–20), written while shaping the prompt (18–20 later, for session modes):
