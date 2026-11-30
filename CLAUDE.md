@@ -13,5 +13,8 @@ Personal-bot mock-up. Before changing anything, read `README.md` (run, layout),
   only, judge on the held-out set with 3 runs.
 - Platform rules go in `core.md`; a persona holds only a bot's job and voice.
 - A design decision goes into `docs/design.md`; a test result into `docs/testing.md`.
+- Nothing in `docs/` is fixed: it records current thinking, not limits. Judge a new idea or source
+  on its merits, not by whether it fits what's decided. Add it only when it changes what we'd build
+  and is better than what we have; then change the design and say what it replaces.
 - `data/` holds the owner's email and Slack content: never commit it, never send it off this
   machine.
