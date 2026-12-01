@@ -49,7 +49,6 @@
   .reply code { font-family: var(--mono); font-size: 0.88em; background: var(--tile); border-radius: 8px; padding: 0 4px; }
   .reply pre { overflow: auto; background: var(--well); border: 1px solid var(--line); border-radius: 16px; padding: 12px; }
   .reply pre code { background: none; padding: 0; }
-  .update { color: var(--muted); font-size: 14px; white-space: pre-wrap; }
 
   .status { display: flex; align-items: center; gap: 12px; font-size: 14px; }
   .status .dot { width: 32px; height: 32px; }
@@ -58,10 +57,6 @@
     -webkit-background-clip: text; background-clip: text; color: transparent; animation: tide 2.6s ease-in-out infinite; }
   .status .clock { font-size: 12px; color: var(--label); font-variant-numeric: tabular-nums; }
   .footer { font-size: 12px; color: var(--muted); }
-  details.steps { font-size: 13px; color: var(--muted); }
-  details.steps summary { cursor: pointer; width: fit-content; }
-  details.steps summary:hover { color: var(--ink); }
-  details.steps div { font-family: var(--mono); font-size: 12px; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .error { color: var(--danger); font-size: 14px; }
 
   .approval { display: flex; flex-direction: column; gap: 8px; font-size: 14px; }
@@ -86,7 +81,7 @@
   @keyframes bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-2.5px); } }
   @media (prefers-reduced-motion: reduce) { .status .text { animation: none; background: none; color: var(--muted); } .dot.working { animation: none; } }
 </style>
-<header><span class="dot"></span><h1 id="botname">Bot</h1><span class="meta" id="mode"></span><button class="quiet" id="new">New chat</button></header>
+<header><span class="dot"></span><h1 id="botname">Bot</h1><span class="meta" id="mode"></span></header>
 <main id="log"></main>
 <form id="f"><div class="composer">
   <textarea id="q" rows="1" placeholder="Ask your bot" autofocus></textarea>
@@ -95,10 +90,11 @@
 <script>
   // Real refs: the form moves in and out of the page, and id globals vanish while it's detached.
   const [log, f, q] = ["log", "f", "q"].map((id) => document.getElementById(id));
-  let thread = crypto.randomUUID(), botName = "Bot", busy = false;
+  let botName = "Bot", status = null, label = null, tick = 0, reply = null, buf = "";
+  const mine = new Set(); // ids of messages this tab sent: the stream's `event` for them is a copy
   const starters = ["What did I miss?", "Who's waiting on me?", "What did I promise?"];
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; return n; };
-  const clock = () => new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const clock = (at) => new Date(at ?? Date.now()).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
   fetch("/bot").then((r) => r.json()).then((b) => { botName = b.name; botname.textContent = b.name; mode.textContent = `slack: ${b.slack} · memory: ${b.memoryMode}`; if (!log.children.length || log.classList.contains("empty")) empty(); });
 
@@ -109,7 +105,6 @@
     log.append(f, row); f.classList.add("inline"); q.focus();
   }
   function started() { if (log.className !== "empty") return; log.className = ""; log.replaceChildren(); document.body.append(f); f.classList.remove("inline"); }
-  document.getElementById("new").onclick = () => { if (!busy) { thread = crypto.randomUUID(); empty(); } };
 
   // Small markdown: headings, lists, fenced code, paragraphs; inline links, bare urls, **bold**, `code`.
   const inline = (node, text) => {
@@ -145,8 +140,6 @@
       node.append(inline(el("p"), para.join("\n")));
     }
   }
-  const brief = (input) => Object.values(input ?? {}).map((v) => String(v).slice(0, 40)).join(", ");
-  const verb = (name) => ({ read_channel: "Reading", read_thread: "Reading", search: "Searching", list_channels: "Looking at channels", read_memory: "Checking memory", remember: "Remembering", edit_memory: "Remembering", send_message: "Drafting", save_progress: "Saving", drop_progress: "Removing" })[name.split(".").pop().replace(/^slack_/, "")] ?? "Working";
 
   const outcome = (c) => ({ sent: c.final !== c.text ? "Edited and sent" : "Sent", discarded: "Discarded", stale: "Stale — redraft?", maybe_sent: "May have been sent — check Slack", replaced: "Replaced" })[c.status] ?? "Sending…";
   function approval(e) {
@@ -167,53 +160,60 @@
     no.onclick = () => answer("discard");
     return card;
   }
-  fetch("/cards").then((r) => r.json()).then((cs) => { if (!cs.length) return; started(); log.prepend(...cs.map((c) => approval({ id: c.id, tool: "send_message", input: { channel: c.channel, reply_to: c.reply_to, text: c.text } }))); });
 
-  async function send(text) {
-    if (busy || !text.trim()) return;
-    busy = true; started();
-    const you = el("div", "you"); you.append(el("div", "bubble chat", text), el("span", "time", clock())); log.append(you);
+  // Everything new goes above the status line while a run works, else at the end.
+  const put = (node) => { status ? log.insertBefore(node, status) : log.append(node); scrollTo(0, document.body.scrollHeight); return node; };
+  const you = (text, at) => { const d = el("div", "you"); d.append(el("div", "bubble chat", text), el("span", "time", clock(at))); return put(d); };
+  const footer = (m, at) => put(el("div", "footer", `${clock(at)} · Worked ${(m.ms / 1000).toFixed(1)}s · $${m.usd.toFixed(4)} · ${m.turns} turns`));
+  const failure = (error) => put(el("div", "error", error === "stopped" ? "Stopped." : `Something went wrong: ${error}`));
+  const card = (c) => put(approval({ id: c.id, tool: "send_message", input: { channel: c.channel, reply_to: c.reply_to, text: c.text } }));
 
-    const status = el("div", "status"), label = el("span", "text", "Thinking"), timer = el("span", "clock", "0:00");
-    status.append(el("span", "dot working"), label, timer);
-    const t0 = Date.now(), tick = setInterval(() => { const s = Math.floor((Date.now() - t0) / 1000); timer.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }, 1000);
-    const steps = el("details", "steps"), summary = el("summary"); steps.append(summary);
-    let count = 0;
+  function working(on) {
+    clearInterval(tick); status?.remove(); status = label = null; reply = null;
+    if (!on) return;
+    const timer = el("span", "clock", "0:00"), stop = el("button", "quiet", "Stop"), t0 = Date.now();
+    label = el("span", "text", "Working…");
+    status = el("div", "status"); status.append(el("span", "dot working"), label, timer, stop);
+    stop.onclick = () => fetch("/stop", { method: "POST" });
+    tick = setInterval(() => { const s = Math.floor((Date.now() - t0) / 1000); timer.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }, 1000);
     log.append(status);
-    const before = (node) => log.insertBefore(node, status);
-    const step = (line) => { steps.append(el("div", "", line)); summary.textContent = `${++count} step${count === 1 ? "" : "s"}`; if (!steps.isConnected) before(steps); };
+    scrollTo(0, document.body.scrollHeight);
+  }
 
-    let reply = null, buf = "";
-    try {
-      const res = await fetch("/chat", { method: "POST", body: JSON.stringify({ thread, text }) });
-      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-      let pending = "";
-      for (;;) {
-        const { value, done } = await reader.read(); if (done) break;
-        pending += value;
-        const lines = pending.split("\n"); pending = lines.pop();
-        for (const line of lines) {
-          if (!line) continue;
-          const e = JSON.parse(line);
-          if (e.type === "text") { if (!reply) { reply = el("div", "reply chat"); before(reply); buf = ""; } buf += e.text; markdown(reply, buf); label.textContent = "Writing"; }
-          else { reply = null;
-            if (e.type === "tool") { step(`→ ${e.name}(${brief(e.input)})`); label.textContent = `${verb(e.name)} ${brief(e.input)}`.trim(); }
-            if (e.type === "update") before(el("div", "update", e.text));
-            if (e.type === "memory") { step(`✎ ${e.file}: ${e.text}`); label.textContent = e.file.startsWith("progress/") ? "Saving progress" : "Remembering"; }
-            if (e.type === "approval") { before(approval(e)); label.textContent = "Waiting for you"; }
-            if (e.type === "done") before(el("div", "footer", `${clock()} · Worked ${(e.ms / 1000).toFixed(1)}s · $${e.usd.toFixed(4)} · ${e.turns} turns`));
-            if (e.type === "error") before(el("div", "error", `Something went wrong: ${e.message}`));
-          }
-          scrollTo(0, document.body.scrollHeight);
-        }
-      }
-    } catch (err) { before(el("div", "error", `Something went wrong: ${err.message}`)); }
-    clearInterval(tick); status.remove(); busy = false; q.focus();
+  const handle = {
+    snapshot(s) {
+      working(false);
+      if (!s.messages.length && !s.cards.length) return empty();
+      if (log.className === "empty") started();
+      log.replaceChildren();
+      for (const m of s.messages)
+        if (m.who === "you") { you(m.text, m.at); if (m.status === "failed") failure(m.error); }
+        else { markdown(put(el("div", "reply chat")), m.reply); footer(m.meta, m.at); }
+      s.cards.forEach(card);
+      if (s.running) working(true);
+    },
+    event(e) { if (!mine.has(e.source_id)) { started(); you(e.text, e.at); } },
+    run_start() { working(true); },
+    status(e) { reply = null; if (label) label.textContent = e.text; },
+    text(e) { if (!reply) { reply = put(el("div", "reply chat")); buf = ""; } buf += e.text; markdown(reply, buf); if (label) label.textContent = "Writing…"; },
+    memory(e) { reply = null; put(el("div", "footer", `✎ ${e.file}: ${e.text}`)); },
+    approval(e) { reply = null; put(approval(e)); },
+    commit(e) { const node = reply ?? put(el("div", "reply chat")); markdown(node, e.reply); working(false); footer(e, Date.now()); },
+    failed(e) { reply?.remove(); working(false); failure(e.error); },
+  };
+  new EventSource("/stream").onmessage = (m) => { const e = JSON.parse(m.data); handle[e.type]?.(e); };
+
+  function send(text) {
+    started();
+    const id = crypto.randomUUID();
+    mine.add(id);
+    you(text);
+    fetch("/chat", { method: "POST", body: JSON.stringify({ id, text }) }).catch((err) => failure(err.message));
+    q.focus();
   }
 
   const grow = () => { q.style.height = "auto"; q.style.height = `${q.scrollHeight}px`; };
   q.oninput = grow;
   q.onkeydown = (ev) => { if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); f.requestSubmit(); } };
-  f.onsubmit = (ev) => { ev.preventDefault(); const text = q.value; if (busy || !text.trim()) return; q.value = ""; grow(); send(text); };
-  empty();
+  f.onsubmit = (ev) => { ev.preventDefault(); const text = q.value; if (!text.trim()) return; q.value = ""; grow(); send(text); };
 </script>
