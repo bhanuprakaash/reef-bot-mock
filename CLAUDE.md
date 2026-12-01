@@ -7,6 +7,9 @@ Personal-bot mock-up. Before changing anything, read `README.md` (run, layout),
 ## Working here
 
 - Smallest change that does the job; no speculative options or layers.
+- When an item or word in a task is unclear, find its source first: issue 1 (direction, test plan
+  and its discussion), PR descriptions, `docs/`. Still unclear: ask the owner. Never guess a
+  meaning and act on it as if it were theirs.
 - Prove changes by running the bot (browser, `curl -N -X POST localhost:4700/chat`, or
   `node test/run.ts`), not by reading code.
 - Prompt changes follow `docs/lessons.md`: real cause first (data, tool, UI), general principles
