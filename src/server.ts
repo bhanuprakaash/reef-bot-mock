@@ -3,9 +3,9 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { loadBot, runTurn, type Emit } from "./bot.ts";
+import { interval, loadBot, nextSlot, runTurn, stamp, type Emit } from "./bot.ts";
 import * as cards from "./approvals.ts";
-import { ensureMemory, loadSlack, postMessage } from "./tools.ts";
+import { ensureMemory, loadSlack, notifyServer, postMessage, timersBlock, timersServer } from "./tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
 const dataDir = process.env.DATA ?? path.join(root, "data");
@@ -26,9 +26,43 @@ db.exec(`
     attempts INTEGER DEFAULT 0, error TEXT, created_at INTEGER, updated_at INTEGER, UNIQUE (source, source_id)
   );
   CREATE TABLE IF NOT EXISTS outbox (
-    id INTEGER PRIMARY KEY, run_id TEXT UNIQUE, prompt TEXT, reply TEXT, meta TEXT, created_at INTEGER
+    id INTEGER PRIMARY KEY, run_id TEXT UNIQUE, prompt TEXT, reply TEXT, meta TEXT, created_at INTEGER, target TEXT DEFAULT 'web'
   );
 `);
+// bot.db files from before timers: add the new columns; everything so far came from and went to the web chat.
+const addColumn = (table: string, column: string) => {
+  if (!(db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column))
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT DEFAULT 'web'`);
+};
+addColumn("outbox", "target");
+addColumn("events", "surface");
+
+// Timers: the owner's routines (bot.json) and the bot's follow-ups (schedule_followup). Times are UTC
+// epoch ms, worked out in the owner's time zone. enabled = 0: a follow-up that ran or was cancelled, or
+// a routine taken out of bot.json.
+db.exec(`CREATE TABLE IF NOT EXISTS timers (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, prompt TEXT NOT NULL, schedule TEXT,
+  target TEXT DEFAULT 'web', next_run_at INTEGER, enabled INTEGER DEFAULT 1, created_at INTEGER NOT NULL, last_run_at INTEGER
+)`);
+type Timer = { id: string; kind: "routine" | "followup"; name: string; prompt: string; schedule: string | null; target: string; next_run_at: number; enabled: number };
+{
+  const now = Date.now();
+  const ids = new Set<string>();
+  for (const r of bot.routines ?? []) {
+    const id = `routine:${r.name}`;
+    ids.add(id);
+    const old = db.prepare("SELECT schedule, enabled FROM timers WHERE id = ?").get(id) as { schedule: string; enabled: number } | undefined;
+    // A routine keeps its next time unless its schedule changed or it was off.
+    const next = old && old.schedule === r.schedule && old.enabled ? undefined : nextSlot(r.schedule, now, bot.timezone);
+    db.prepare(
+      `INSERT INTO timers (id, kind, name, prompt, schedule, target, next_run_at, enabled, created_at) VALUES (?, 'routine', ?, ?, ?, ?, ?, 1, ?)
+       ON CONFLICT (id) DO UPDATE SET prompt = excluded.prompt, schedule = excluded.schedule, target = excluded.target, enabled = 1,
+         next_run_at = COALESCE(?, next_run_at)`,
+    ).run(id, r.name, r.prompt, r.schedule, r.target ?? "web", next ?? 0, now, next ?? null);
+  }
+  for (const { id } of db.prepare("SELECT id FROM timers WHERE kind = 'routine' AND enabled = 1").all() as { id: string }[])
+    if (!ids.has(id)) db.prepare("UPDATE timers SET enabled = 0 WHERE id = ?").run(id);
+}
 if (process.env.FRESH) db.exec("DELETE FROM events; DELETE FROM outbox");
 // Left "running" by a server that died: run again, or give up after 3 tries.
 db.prepare(
@@ -38,7 +72,7 @@ db.prepare(
 cards.recover(store);
 
 const realSlack = process.env.SLACK === "real";
-const slack = realSlack ? null : loadSlack(path.join(root, "fixtures", "slack.json"));
+const slack = realSlack ? null : loadSlack(process.env.SLACK_FIXTURE ?? path.join(root, "fixtures", "slack.json")); // SLACK_FIXTURE: tests change Slack
 let session: { id: string; usd: number } | undefined; // the SDK session and its cost so far
 let current: { runId: string; abort: AbortController } | undefined;
 
@@ -60,6 +94,10 @@ const sentences: Record<string, (i: any) => string> = {
   save_progress: () => "Saving a draft…",
   drop_progress: () => "Removing a draft…",
   send_message: (i) => `Preparing a message to ${channel(i)} for your approval…`,
+  schedule_followup: () => "Setting a follow-up…",
+  list_timers: () => "Checking your routines and follow-ups…",
+  cancel_followup: () => "Cancelling a follow-up…",
+  notify_owner: () => "Writing to you…",
 };
 const sentence = (name: string, input: unknown) => sentences[name.split(".").pop()!.replace(/^slack_/, "")]?.(input) ?? "Working…";
 
@@ -74,6 +112,7 @@ const transaction = (fn: () => void) => {
   }
 };
 
+type Row = { id: number; source: string; payload: string };
 let working = false;
 async function work() {
   if (working) return;
@@ -81,10 +120,14 @@ async function work() {
   try {
     for (;;) {
       const runId = crypto.randomUUID();
-      let rows: { id: number; payload: string }[] = [];
+      let rows: Row[] = [];
+      // The owner's messages first, all waiting ones together. Otherwise one timer, alone in its own new
+      // session: it isn't the owner talking, so it mustn't join their messages or take over the chat's session.
       transaction(() => {
-        rows = db.prepare("SELECT id, payload FROM events WHERE status = 'pending' ORDER BY id").all() as typeof rows;
-        db.prepare("UPDATE events SET status = 'running', run_id = ?, attempts = attempts + 1, updated_at = ? WHERE status = 'pending'").run(runId, Date.now());
+        rows = db.prepare("SELECT id, source, payload FROM events WHERE status = 'pending' AND source = 'chat' ORDER BY id").all() as Row[];
+        if (!rows.length) rows = db.prepare("SELECT id, source, payload FROM events WHERE status = 'pending' AND source = 'timer' ORDER BY id LIMIT 1").all() as Row[];
+        const mark = db.prepare("UPDATE events SET status = 'running', run_id = ?, attempts = attempts + 1, updated_at = ? WHERE id = ?");
+        for (const r of rows) mark.run(runId, Date.now(), r.id);
       });
       if (!rows.length) return;
       await run(runId, rows);
@@ -94,26 +137,37 @@ async function work() {
   }
 }
 
-async function run(runId: string, rows: { id: number; payload: string }[]) {
+async function run(runId: string, rows: Row[]) {
   const abort = new AbortController();
   current = { runId, abort };
-  broadcast({ type: "run_start", run_id: runId, events: rows.map((r) => r.id) });
+  const timer: TimerPayload | undefined = rows[0].source === "timer" ? JSON.parse(rows[0].payload) : undefined;
+  const label = timer ? `${timer.kind === "routine" ? "Routine" : "Follow-up"} "${timer.name}"` : undefined;
+  broadcast({ type: "run_start", run_id: runId, events: rows.map((r) => r.id), ...(label ? { label } : {}) });
   const started = Date.now();
   let reply = "";
-  let committed: { ids: string[]; text: string; meta: Record<string, number> } | undefined;
+  const notes: string[] = []; // a timer run's notify_owner messages: its only output
+  let committed: { ids: string[]; text: string; meta: Record<string, unknown> } | undefined;
   const emit: Emit = (e) => {
-    if (e.type === "text") reply += e.text;
+    if (e.type === "text") {
+      reply += e.text;
+      if (timer) return; // a timer run's final message isn't shown
+    }
     if (e.type === "tool") broadcast({ type: "status", text: sentence(String(e.name), e.input) });
     else if (e.type !== "update") broadcast(e);
   };
   try {
-    const { lines, ids } = cards.outcomes(store);
-    const texts = rows.map((r) => JSON.parse(r.payload).text).join("\n\n");
+    // Card outcomes are for the chat session; a timer run's new session would take them and drop them.
+    const { lines, ids } = timer ? { lines: "", ids: [] } : cards.outcomes(store);
+    const texts = timer ? timerPrompt(timer) : rows.map((r) => JSON.parse(r.payload).text).join("\n\n");
     const prompt = lines ? `${lines}\n\n${texts}` : texts;
-    const prev = session;
-    const history = (db.prepare("SELECT prompt, reply FROM outbox ORDER BY id DESC LIMIT 5").all() as { prompt: string; reply: string }[])
+    const prev = timer ? undefined : session;
+    // What the bot already told the owner: chat replies and what timer runs sent, on any surface.
+    const history = (db.prepare("SELECT prompt, reply, meta FROM outbox ORDER BY id DESC LIMIT 5").all() as { prompt: string; reply: string; meta: string }[])
       .reverse()
-      .map((r) => ({ say: r.prompt, reply: r.reply }));
+      .map((r) => {
+        const { label } = JSON.parse(r.meta);
+        return label ? { say: label, reply: r.reply, timer: true } : { say: r.prompt, reply: r.reply };
+      });
     const { sessionId, log, result } = await runTurn({
       bot,
       botDir,
@@ -124,8 +178,11 @@ async function run(runId: string, rows: { id: number; payload: string }[]) {
       history,
       prompt,
       pending: cards.pendingBlock(store),
+      extraKnown: timersBlock(db, bot.timezone),
       emit,
       signal: abort.signal,
+      cacheTtl: timer ? "5m" : "1h",
+      extraMcpServers: { timers: timersServer(db, bot.timezone, emit), ...(timer ? { owner: notifyServer(bot.owner, notes) } : {}) },
       approve: (id, tool, input) => {
         cards.create(store, id, input);
         emit({ type: "approval", id, tool, input });
@@ -133,21 +190,23 @@ async function run(runId: string, rows: { id: number; payload: string }[]) {
     });
     // total_cost_usd is the session's running total: subtract only when the session was resumed.
     const usd = (result?.total_cost_usd ?? 0) - (sessionId === prev?.id ? prev.usd : 0);
-    fs.appendFileSync(runsFile, JSON.stringify({ at: new Date().toISOString(), run_id: runId, prompt, memoryMode, model: bot.model, usd, log }) + "\n");
+    fs.appendFileSync(runsFile, JSON.stringify({ at: new Date().toISOString(), run_id: runId, source: rows[0].source, session: sessionId, prompt, memoryMode, model: bot.model, usd, log }) + "\n");
     if (abort.signal.aborted) throw new Error("stopped");
     if (result?.subtype !== "success") throw new Error(result?.subtype ?? "no result");
     if (result.is_error) throw new Error(result.result || "error");
-    const meta = { usd, ms: Date.now() - started, turns: result.num_turns };
-    const text: string = result.result || reply;
+    const meta = { usd, ms: Date.now() - started, turns: result.num_turns, ...(label ? { label } : {}) };
+    // A timer run says only what it passed to notify_owner; one that passed nothing is silent: no row.
+    const text: string = timer ? notes.join("\n\n") : result.result || reply;
+    const target = timer?.target ?? "web";
     transaction(() => {
-      db.prepare("INSERT INTO outbox (run_id, prompt, reply, meta, created_at) VALUES (?, ?, ?, ?, ?)").run(runId, prompt, text, JSON.stringify(meta), Date.now());
+      if (text) db.prepare("INSERT INTO outbox (run_id, prompt, reply, meta, created_at, target) VALUES (?, ?, ?, ?, ?, ?)").run(runId, prompt, text, JSON.stringify(meta), Date.now(), target);
       const { changes } = db.prepare("UPDATE events SET status = 'done', updated_at = ? WHERE run_id = ?").run(Date.now(), runId);
       if (changes !== rows.length) throw new Error(`committed ${changes} of ${rows.length} events`);
     });
-    if (sessionId) session = { id: sessionId, usd: result.total_cost_usd };
+    if (sessionId && !timer) session = { id: sessionId, usd: result.total_cost_usd };
     committed = { ids, text, meta };
   } catch (err) {
-    session = undefined;
+    if (!timer) session = undefined;
     const error = abort.signal.aborted ? "stopped" : err instanceof Error ? err.message : String(err);
     db.prepare("UPDATE events SET status = 'failed', error = ?, updated_at = ? WHERE run_id = ? AND status = 'running'").run(error, Date.now(), runId);
     broadcast({ type: "failed", run_id: runId, error });
@@ -156,13 +215,81 @@ async function run(runId: string, rows: { id: number; payload: string }[]) {
   }
   if (!committed) return;
   cards.markHeard(store, committed.ids);
-  broadcast({ type: "commit", run_id: runId, reply: committed.text, ...committed.meta });
+  if (!committed.text) return broadcast({ type: "run_end", run_id: runId }); // silent: nothing posted, the page stops its status line
+  deliver({ run_id: runId, reply: committed.text, target: timer?.target ?? "web", ...committed.meta });
 }
 
+// Where a committed message goes. web: the chat page over SSE. slack_dm: a stub, kept in
+// data/slack_dm.jsonl, not shown in the web chat.
+function deliver(row: { run_id: string; reply: string; target: string } & Record<string, unknown>) {
+  if (row.target === "slack_dm") {
+    fs.appendFileSync(path.join(dataDir, "slack_dm.jsonl"), JSON.stringify({ at: new Date().toISOString(), to: bot.slackUser, text: row.reply }) + "\n");
+    console.log(`slack_dm (stub) to ${bot.slackUser}: ${row.reply.slice(0, 80)}`);
+    broadcast({ type: "run_end", run_id: row.run_id });
+  } else broadcast({ type: "commit", ...row });
+}
+
+// ---- Scheduler -----------------------------------------------------------------------------------
+
+type TimerPayload = { timer_id: string; kind: "routine" | "followup"; name: string; prompt: string; target: string; scheduled_at: number; fired_at: number };
+const grace = Number(process.env.TIMER_GRACE_MIN ?? 5) * 60_000;
+
+// Due timers become events, in one transaction with moving each timer on. No backfill: a routine fires
+// once for its latest missed slot and moves to the next slot after now. A routine more than half its
+// interval past that slot is skipped (a morning brief waking at 11 pm). A follow-up always fires.
+function fireDue(now: number) {
+  let added = 0;
+  transaction(() => {
+    for (const t of db.prepare("SELECT * FROM timers WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at").all(now) as Timer[]) {
+      let slot = t.next_run_at;
+      if (t.schedule) for (let n; (n = nextSlot(t.schedule, slot, bot.timezone, slot)) <= now; ) slot = n;
+      if (t.schedule && now - slot > interval(t.schedule) / 2) console.log(`skipped ${t.id}: due ${new Date(slot).toISOString()}, too late`);
+      else {
+        const payload: TimerPayload = { timer_id: t.id, kind: t.kind, name: t.name, prompt: t.prompt, target: t.target, scheduled_at: slot, fired_at: now };
+        added += Number(
+          db
+            .prepare("INSERT OR IGNORE INTO events (source, source_id, payload, status, attempts, created_at, updated_at) VALUES ('timer', ?, ?, 'pending', 0, ?, ?)")
+            .run(`${t.id}:${slot}`, JSON.stringify(payload), now, now).changes,
+        );
+        db.prepare("UPDATE timers SET last_run_at = ? WHERE id = ?").run(now, t.id);
+      }
+      if (t.schedule) db.prepare("UPDATE timers SET next_run_at = ? WHERE id = ?").run(nextSlot(t.schedule, now, bot.timezone, slot), t.id);
+      else db.prepare("UPDATE timers SET enabled = 0 WHERE id = ?").run(t.id);
+    }
+  });
+  return added;
+}
+
+// A timer run's message: a late notice when it fired late, then how this run reaches the owner, then the
+// timer's own prompt.
+function timerPrompt(p: TimerPayload) {
+  const late =
+    p.fired_at - p.scheduled_at > grace
+      ? `[Scheduled for ${stamp(p.scheduled_at, bot.timezone)}; running late at ${stamp(p.fired_at, bot.timezone)} (Mac was asleep/offline). Mention briefly that this is late.]\n`
+      : "";
+  const how = `[${p.kind === "routine" ? "Routine" : "Follow-up"} "${p.name}". ${bot.owner} isn't in the chat: call notify_owner only when there is something worth telling them; if nothing changed, finish without calling it.]`;
+  return `${late}${how}\n${p.prompt}`;
+}
+
+// On start and every TIMER_POLL_MS (10 s); after the Mac sleeps, the first tick on wake catches up.
+const tick = () => {
+  if (fireDue(Date.now())) work().catch(console.error);
+};
+setInterval(() => {
+  try {
+    tick();
+  } catch (err) {
+    console.error(err);
+  }
+}, Number(process.env.TIMER_POLL_MS ?? 10_000)).unref();
+
 function snapshot() {
-  const events = db.prepare("SELECT payload, status, error, created_at FROM events ORDER BY id DESC LIMIT 40").all() as any[];
+  const events = db.prepare("SELECT payload, status, error, created_at FROM events WHERE source = 'chat' ORDER BY id DESC LIMIT 40").all() as any[];
   const replies = db
-    .prepare("SELECT reply, meta, COALESCE((SELECT MAX(created_at) FROM events WHERE run_id = outbox.run_id), created_at) AS created_at FROM outbox ORDER BY id DESC LIMIT 40")
+    .prepare(
+      `SELECT reply, meta, COALESCE((SELECT MAX(created_at) FROM events WHERE run_id = outbox.run_id AND source = 'chat'), created_at) AS created_at
+       FROM outbox WHERE target = 'web' ORDER BY id DESC LIMIT 40`,
+    )
     .all() as any[];
   const messages = [
     ...events.map((e) => ({ who: "you", text: JSON.parse(e.payload).text, status: e.status, error: e.error, at: e.created_at })),
@@ -223,6 +350,7 @@ http
       const card = cards.answer(store, id, { send: action !== "discard", text: action === "edit" ? text : undefined }, (c, body) =>
         postMessage(slack!, bot.owner, c.channel, body, c.reply_to),
       );
+      if (card) broadcast({ type: "card_updated", card });
       return json(res, card ?? null, card ? 200 : 404);
     }
     if (req.url === "/bot") return json(res, { name: bot.name, memoryMode, slack: realSlack ? "real, read-only" : "fake" });
@@ -230,5 +358,6 @@ http
   })
   .listen(Number(process.env.PORT ?? 4700), "127.0.0.1", () => {
     console.log(`${bot.name} on http://127.0.0.1:${process.env.PORT ?? 4700}`);
+    tick();
     work().catch(console.error);
   });

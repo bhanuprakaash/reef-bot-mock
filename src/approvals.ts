@@ -17,6 +17,7 @@ export type Card = {
   final?: string; // what was posted, when the owner edited it
   result?: unknown;
   told: boolean; // the bot has heard how it ended
+  surface: string; // where it was shown; any open surface can answer it
 };
 export type Store = { dir: string; memoryDir: string; owner: string };
 export type Post = (card: Card, text: string) => unknown;
@@ -45,6 +46,7 @@ export function create(s: Store, id: string, input: Record<string, unknown>) {
     text: String(input.text),
     status: "pending",
     told: false,
+    surface: "web",
   };
   const [draft] = matchingDrafts(s.memoryDir, card.text);
   if (draft) card.draft = { id: draft, hash: hash(progressFile(s.memoryDir, draft)) };

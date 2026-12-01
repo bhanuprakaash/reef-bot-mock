@@ -4,7 +4,17 @@ import path from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { findChannel, knownBlock, memoryFiles, memoryServer, progressBlock, progressServer, slackServer, type Slack } from "./tools.ts";
 
-export type Bot = { name: string; owner: string; slackUser: string; model: string; effort: string; memoryMode: string };
+export type Bot = {
+  name: string;
+  owner: string;
+  slackUser: string;
+  model: string;
+  effort: string;
+  memoryMode: string;
+  timezone: string; // the owner's; default: this machine's
+  routines?: Routine[];
+};
+export type Routine = { name: string; schedule: string; prompt: string; target?: string }; // schedule: "daily 08:30", "weekdays 09:00", "every 30m"
 export type Emit = (e: Record<string, unknown>) => void;
 export type Approve = (id: string, tool: string, input: Record<string, unknown>) => void; // shows the owner a card; the click does the send
 
@@ -13,7 +23,69 @@ const root = path.join(import.meta.dirname, "..");
 const workDir = path.join(os.tmpdir(), "reef-bot-work");
 fs.mkdirSync(workDir, { recursive: true });
 
-export const loadBot = (botDir: string): Bot => JSON.parse(fs.readFileSync(path.join(botDir, "bot.json"), "utf8"));
+export const loadBot = (botDir: string): Bot => {
+  const bot = JSON.parse(fs.readFileSync(path.join(botDir, "bot.json"), "utf8"));
+  return { ...bot, timezone: process.env.BOT_TZ ?? bot.timezone ?? systemZone() };
+};
+
+// ---- The owner's clock: dates and times in their time zone (bot.json `timezone`) ------------------
+
+export const systemZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+const parts = (ms: number, tz: string) =>
+  Object.fromEntries(
+    new Intl.DateTimeFormat("en-GB", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", weekday: "short", hourCycle: "h23" })
+      .formatToParts(ms)
+      .map((p) => [p.type, p.value]),
+  );
+// The owner's calendar date, e.g. 2026-12-01. A UTC date is a day off in an early-morning run east of UTC.
+export const localDate = (ms: number, tz: string) => {
+  const p = parts(ms, tz);
+  return `${p.year}-${p.month}-${p.day}`;
+};
+export const localTime = (ms: number, tz: string) => {
+  const p = parts(ms, tz);
+  return `${p.hour}:${p.minute}`;
+};
+// "Tue, Dec 1, 2026, 08:05 GMT+5:30 (Asia/Kolkata)"
+export const stamp = (ms: number, tz: string) => {
+  const day = new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "short", month: "short", day: "numeric", year: "numeric" }).format(ms);
+  const zone = new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "short" }).formatToParts(ms).find((p) => p.type === "timeZoneName")?.value;
+  return `${day}, ${localTime(ms, tz)} ${zone} (${tz})`;
+};
+const offset = (ms: number, tz: string) => {
+  const p = parts(ms, tz);
+  return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - Math.floor(ms / 1000) * 1000;
+};
+// "2026-12-02 09:00" (or ISO without a zone) in the owner's zone, or ISO with a zone → epoch ms. Undefined if unreadable.
+export function zoned(local: string, tz: string) {
+  const m = local.trim().match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?$/);
+  if (!m) {
+    const t = /(Z|[+-]\d{2}:?\d{2})$/.test(local.trim()) ? Date.parse(local) : NaN;
+    return Number.isNaN(t) ? undefined : t;
+  }
+  const guess = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+  return guess - offset(guess - offset(guess, tz), tz);
+}
+// A schedule's slot length, for the stale cap: a day for daily and weekdays, N minutes for "every Nm".
+export const interval = (schedule: string) => (/^every (\d+)m$/.test(schedule) ? Number(schedule.match(/\d+/)![0]) * 60_000 : 86_400_000);
+// The first slot of `schedule` strictly after `after`. "every Nm" counts from `from` (its last slot).
+export function nextSlot(schedule: string, after: number, tz: string, from = after) {
+  const every = schedule.match(/^every (\d+)m$/);
+  if (every) {
+    const n = Number(every[1]) * 60_000;
+    return from + (Math.floor((after - from) / n) + 1) * n;
+  }
+  const m = schedule.match(/^(daily|weekdays) (\d{2}:\d{2})$/);
+  if (!m) throw new Error(`bad schedule: ${schedule}`);
+  const [y, mo, d] = localDate(after, tz).split("-").map(Number);
+  for (let i = 0; i < 9; i++) {
+    const day = new Date(Date.UTC(y, mo - 1, d + i)).toISOString().slice(0, 10);
+    const t = zoned(`${day} ${m[2]}`, tz)!;
+    if (t <= after || (m[1] === "weekdays" && ["Sat", "Sun"].includes(parts(t, tz).weekday))) continue;
+    return t;
+  }
+  throw new Error(`no slot for ${schedule}`);
+}
 
 // SLACK=real: the official Slack MCP (reuses Claude Code's stored sign-in), read-only for testing.
 // Known writes are hidden from the model; anything else not on the read list is denied.
@@ -47,18 +119,20 @@ const idleLimit = Number(process.env.ROLL_IDLE_MIN ?? 60) * 60_000;
 const sizeLimit = Number(process.env.ROLL_TOKENS ?? 40_000);
 
 function systemPrompt(bot: Bot, botDir: string, memory: string) {
-  const fill = (s: string) => s.replaceAll("{owner}", bot.owner).replaceAll("{today}", new Date().toDateString());
+  // No date here: the system prompt is cached for an hour and must not change at midnight. A session's
+  // first message carries the time instead ([Now: …], runTurn).
+  const fill = (s: string) => s.replaceAll("{owner}", bot.owner);
   return fill(fs.readFileSync(path.join(root, "core.md"), "utf8"))
     .replace("{persona}", fill(fs.readFileSync(path.join(botDir, "persona.md"), "utf8")).trim())
     .replace("{memory}", memory);
 }
 
-export type Exchange = { say: string; reply: string };
+export type Exchange = { say: string; reply: string; timer?: boolean }; // timer: a routine or follow-up run, not the owner speaking
 
 // What we know about each session: the memory it last saw (something else, a routine or another chat,
-// can change memory while it sits idle), when it last ran and how big it was. No record (a restart):
-// start a new session.
-const seen = new Map<string, { files: Record<string, string>; at: number; tokens: number }>();
+// can change memory while it sits idle), when it last ran, how big it was, and the owner's date then.
+// No record (a restart): start a new session.
+const seen = new Map<string, { files: Record<string, string>; at: number; tokens: number; day: string }>();
 
 export type Turn = {
   bot: Bot;
@@ -74,6 +148,11 @@ export type Turn = {
   emit: Emit;
   approve: Approve;
   signal?: AbortSignal;
+  // "5m" for a run nobody resumes (a routine, a follow-up): a 1-hour cache write costs more and no later
+  // run reads it. Default "1h", the SDK's.
+  cacheTtl?: "5m" | "1h";
+  extraMcpServers?: Record<string, any>; // timers, notify_owner
+  extraKnown?: string; // more index blocks for <known> (<timers>)
 };
 
 // One user message through the bot. Returns the session to resume and the SDK messages.
@@ -81,7 +160,7 @@ export async function runTurn(t: Turn) {
   const log: any[] = [];
   let sessionId = t.sessionId;
   const real = t.slack === null;
-  const memory = knownBlock(t.memoryDir, t.memoryMode) + progressBlock(t.memoryDir) + t.pending;
+  const memory = knownBlock(t.memoryDir, t.memoryMode) + progressBlock(t.memoryDir) + t.pending + (t.extraKnown ?? "");
   const inMessage = memoryAt === "message";
   const startedAt = Date.now();
   const now = t.at ?? startedAt;
@@ -90,14 +169,16 @@ export async function runTurn(t: Turn) {
   // Every file, not only what <known> shows: a file read on demand can change too (scenario 21).
   const files = memoryFiles(t.memoryDir);
   const changed = [...new Set([...Object.keys(files), ...Object.keys(last?.files ?? {})])].filter((f) => files[f] !== last?.files[f]).sort();
+  // A new day starts a new session: its first message carries the new date.
+  const today = localDate(now, t.bot.timezone);
   const live =
-    sessionMode === "resume" || (sessionMode === "auto" && !!last && now - last.at < idleLimit && last.tokens < sizeLimit);
+    sessionMode === "resume" || (sessionMode === "auto" && !!last && now - last.at < idleLimit && last.tokens < sizeLimit && last.day === today);
   const resume = live ? t.sessionId : undefined;
   const recent =
     !resume && sessionMode !== "fresh" && t.history?.length
       ? `<recent_chat>\nThe last messages of this chat:\n\n${t.history
           .slice(-5)
-          .map((e) => `${t.bot.owner}: ${e.say}\nYou: ${e.reply.trim()}`)
+          .map((e) => (e.timer ? `(${e.say})\nYou: ${e.reply.trim()}` : `${t.bot.owner}: ${e.say}\nYou: ${e.reply.trim()}`))
           .join("\n\n")}\n</recent_chat>\n\n`
       : "";
   const known = !inMessage
@@ -108,7 +189,7 @@ export async function runTurn(t: Turn) {
         ? `<known>\nChanged since you last saw them: ${changed.join(", ")}. This copy replaces the earlier one; read a changed file again before relying on what you read before:\n${memory}\n</known>\n\n`
         : "";
   const run = query({
-    prompt: known + recent + t.prompt,
+    prompt: `${known}${recent}${resume ? "" : `[Now: ${stamp(now, t.bot.timezone)}]\n`}${t.prompt}`,
     options: {
       model: t.bot.model,
       effort: t.bot.effort as any,
@@ -122,8 +203,9 @@ export async function runTurn(t: Turn) {
       strictMcpConfig: true,
       mcpServers: {
         slack: real ? realSlackServer : slackServer(t.slack!, t.bot.slackUser),
-        memory: memoryServer(t.memoryDir, t.memoryMode, t.emit, touched),
+        memory: memoryServer(t.memoryDir, t.memoryMode, t.emit, touched, t.bot.timezone),
         progress: progressServer(t.memoryDir, t.emit, touched),
+        ...t.extraMcpServers,
       },
       disallowedTools: real ? slackWrites : [],
       cwd: workDir,
@@ -132,6 +214,7 @@ export async function runTurn(t: Turn) {
         HOME: process.env.HOME,
         USER: process.env.USER,
         ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL, // set to capture requests (proxy.ts)
+        ...(t.cacheTtl === "5m" ? { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m", CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m" } : {}),
       },
       resume,
       includePartialMessages: true,
@@ -177,7 +260,8 @@ export async function runTurn(t: Turn) {
     const after = memoryFiles(t.memoryDir);
     const saw = { ...files };
     for (const f of touched) if (f in after) saw[f] = after[f]; else delete saw[f];
-    seen.set(sessionId, { files: saw, at: now + (Date.now() - startedAt), tokens: tokens || (last?.tokens ?? 0) });
+    const at = now + (Date.now() - startedAt);
+    seen.set(sessionId, { files: saw, at, tokens: tokens || (last?.tokens ?? 0), day: resume && last ? last.day : today });
   }
   return { sessionId, log, result, rolled: !!t.sessionId && !resume, tokens };
 }

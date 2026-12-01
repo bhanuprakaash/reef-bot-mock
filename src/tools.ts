@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
+import type { DatabaseSync } from "node:sqlite";
+import { localDate, stamp, zoned } from "./bot.ts";
 
 type Emit = (event: Record<string, unknown>) => void;
 type Msg = { ts: string; user: string; text: string; thread?: string };
@@ -111,7 +113,7 @@ const memoryPath = (dir: string, file: string) => path.join(dir, path.basename(f
 // save, then a final message that only reported the save (testing.md, "hidden answer").
 const unseen = " The owner hasn't seen anything from this turn yet: the answer to what they asked still goes in your final message, in full.";
 
-export function memoryServer(dir: string, mode: string, emit: Emit, touched: Set<string>) {
+export function memoryServer(dir: string, mode: string, emit: Emit, touched: Set<string>, tz: string) {
   const tools = [
     tool(
       "remember",
@@ -119,7 +121,8 @@ export function memoryServer(dir: string, mode: string, emit: Emit, touched: Set
       { file: fileName, line: z.string() },
       async ({ file, line }) => {
         const p = memoryPath(dir, file);
-        const entry = `- ${new Date().toISOString().slice(0, 10)}: ${line.replace(/^- /, "")}`;
+        // The owner's date, not UTC's: a save at 1am in India is still today there.
+        const entry = `- ${localDate(Date.now(), tz)}: ${line.replace(/^- /, "")}`;
         if (!fs.existsSync(p)) fs.writeFileSync(p, `# ${path.basename(p, ".md")}\n`);
         fs.appendFileSync(p, `${entry}\n`);
         touched.add(path.basename(p));
@@ -296,4 +299,89 @@ export function knownBlock(dir: string, mode: string) {
   const full = (list: string[]) => list.map((f) => `<file name="${f}">\n${read(f)}\n</file>`).join("\n");
   const pushed = mode === "push" ? files.filter((f) => !archives.has(f)) : mode === "hybrid" ? ["me.md"] : [];
   return [full(pushed), index(files.filter((f) => !pushed.includes(f)))].filter(Boolean).join("\n");
+}
+
+// Timers (data/bot.db `timers`): the owner's routines and the follow-ups the bot sets itself. The table
+// and scheduler live in server.ts; these are the bot's tools on it.
+type TimerRow = { id: string; kind: string; name: string; prompt: string; schedule: string | null; next_run_at: number };
+
+export function timersServer(db: DatabaseSync, tz: string, emit: Emit) {
+  return createSdkMcpServer({
+    name: "timers",
+    alwaysLoad: true,
+    tools: [
+      tool(
+        "schedule_followup",
+        "Come back to something later on your own, e.g. check tomorrow morning whether Ravi replied. At `at` you get a run with `prompt` as its instruction. Check <timers> first so you don't set the same one twice.",
+        {
+          name: z.string().describe("short label, e.g. check-ravi-reply"),
+          at: z.string().describe("when: owner's local time as YYYY-MM-DD HH:MM, or ISO with a zone"),
+          prompt: z.string().describe("what to check and what to tell the owner, written so you understand it later without this chat"),
+        },
+        async ({ name, at, prompt }) => {
+          const when = zoned(at, tz);
+          const now = Date.now();
+          if (when === undefined) return fail(`can't read "${at}": use YYYY-MM-DD HH:MM`);
+          if (when <= now) return fail(`${at} has passed; it's ${stamp(now, tz)}`);
+          const n = (db.prepare("SELECT COUNT(*) AS n FROM timers WHERE kind = 'followup'").get() as { n: number }).n + 1;
+          const id = `f${n}`;
+          db.prepare("INSERT INTO timers (id, kind, name, prompt, schedule, target, next_run_at, enabled, created_at) VALUES (?, 'followup', ?, ?, NULL, 'web', ?, 1, ?)").run(
+            id, name.trim(), prompt.trim(), when, now,
+          );
+          emit({ type: "memory", action: "timer", file: "follow-ups", text: `${id} ${name.trim()} at ${stamp(when, tz)}` });
+          return text(`set ${id} for ${stamp(when, tz)}`);
+        },
+      ),
+      tool("list_timers", "List the owner's routines (read-only) and your follow-ups that haven't run yet.", {}, async () => {
+        const rows = db.prepare("SELECT * FROM timers WHERE enabled = 1 ORDER BY next_run_at").all() as TimerRow[];
+        return text(
+          rows.length
+            ? rows.map((t) => `- ${t.id} (${t.kind === "routine" ? `routine, ${t.schedule}` : "follow-up"}) ${t.name}, next ${stamp(t.next_run_at, tz)}: ${t.prompt}`).join("\n")
+            : "no routines or follow-ups",
+        );
+      }),
+      tool(
+        "cancel_followup",
+        "Cancel a follow-up you set, when it's no longer needed. Routines are the owner's settings; you can't change or cancel them.",
+        { id: z.string().describe("e.g. f3") },
+        async ({ id }) => {
+          const t = db.prepare("SELECT * FROM timers WHERE id = ?").get(id) as (TimerRow & { enabled: number }) | undefined;
+          if (!t) return fail(`no timer ${id}`);
+          if (t.kind !== "followup") return fail(`${id} is ${t.kind === "routine" ? "a routine, the owner's setting" : "not a follow-up"}; you can't cancel it`);
+          if (!t.enabled) return text(`${id} already ran or was cancelled`);
+          db.prepare("UPDATE timers SET enabled = 0 WHERE id = ?").run(id);
+          emit({ type: "memory", action: "timer", file: "follow-ups", text: `cancelled ${id} ${t.name}` });
+          return text(`cancelled ${id}`);
+        },
+      ),
+    ],
+  });
+}
+
+// The bot's active follow-ups, for <known> (like <progress> and <cards>): no duplicates without a tool call.
+export function timersBlock(db: DatabaseSync, tz: string) {
+  const rows = db.prepare("SELECT * FROM timers WHERE kind = 'followup' AND enabled = 1 ORDER BY next_run_at").all() as TimerRow[];
+  return rows.length
+    ? "\n<timers>\nFollow-ups you've set (cancel with cancel_followup):\n" + rows.map((t) => `- ${t.id} ${t.name}, ${stamp(t.next_run_at, tz)}`).join("\n") + "\n</timers>"
+    : "";
+}
+
+// Only in a timer run: the one way it reaches the owner. Collected here and delivered when the run
+// commits, like a chat reply, so a failed or retried run never half-delivers.
+export function notifyServer(owner: string, notes: string[]) {
+  return createSdkMcpServer({
+    name: "owner",
+    alwaysLoad: true,
+    tools: [
+      tool(
+        "notify_owner",
+        `Tell ${owner} something from a routine or follow-up run: the brief itself, or what changed. The whole message goes here; nothing else from this run reaches them.`,
+        { text: z.string() },
+        async ({ text: body }) => {
+          notes.push(body.trim());
+          return text(`queued for ${owner}: it reaches them when this run ends.`);
+        },
+      ),
+    ],
+  });
 }

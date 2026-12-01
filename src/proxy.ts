@@ -6,7 +6,7 @@ import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 
-const dir = path.join(import.meta.dirname, "..", "data", "captures");
+const dir = path.join(process.env.DATA ?? path.join(import.meta.dirname, "..", "data"), "captures");
 fs.mkdirSync(dir, { recursive: true });
 let n = 0;
 
@@ -36,4 +36,4 @@ http
       up.end(body);
     });
   })
-  .listen(4600, "127.0.0.1", () => console.log("capture proxy on http://127.0.0.1:4600"));
+  .listen(Number(process.env.PROXY_PORT ?? 4600), "127.0.0.1", () => console.log(`capture proxy on http://127.0.0.1:${process.env.PROXY_PORT ?? 4600}`));
