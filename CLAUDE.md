@@ -14,7 +14,8 @@ Personal-bot mock-up. Before changing anything, read `README.md` (run, layout),
   `node test/run.ts`), not by reading code.
 - Prompt changes follow `docs/lessons.md`: real cause first (data, tool, UI), general principles
   only, judge on the held-out set with 3 runs.
-- Platform rules go in `core.md`; a persona holds only a bot's job and voice.
+- Platform rules go in `core.md`; how to use a tool goes in its description or result; a persona
+  holds only a bot's job and voice.
 - A design decision goes into `docs/design.md`; a test result into `docs/testing.md`.
 - Nothing in `docs/` is fixed: it records current thinking, not limits. Judge a new idea or source
   on its merits, not by whether it fits what's decided. Add it only when it changes what we'd build
