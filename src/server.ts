@@ -136,6 +136,7 @@ async function run(runId: string, rows: { id: number; payload: string }[]) {
     if (sessionId && result) session = { id: sessionId, usd: result.total_cost_usd };
     if (abort.signal.aborted) throw new Error("stopped");
     if (result?.subtype !== "success") throw new Error(result?.subtype ?? "no result");
+    if (result.is_error) throw new Error(result.result || "error");
     const meta = { usd, ms: Date.now() - started, turns: result.num_turns };
     const text: string = result.result || reply;
     transaction(() => {
