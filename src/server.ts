@@ -133,7 +133,6 @@ async function run(runId: string, rows: { id: number; payload: string }[]) {
     // total_cost_usd is the session's running total: subtract only when the session was resumed.
     const usd = (result?.total_cost_usd ?? 0) - (sessionId === prev?.id ? prev.usd : 0);
     fs.appendFileSync(runsFile, JSON.stringify({ at: new Date().toISOString(), run_id: runId, prompt, memoryMode, model: bot.model, usd, log }) + "\n");
-    if (sessionId && result) session = { id: sessionId, usd: result.total_cost_usd };
     if (abort.signal.aborted) throw new Error("stopped");
     if (result?.subtype !== "success") throw new Error(result?.subtype ?? "no result");
     if (result.is_error) throw new Error(result.result || "error");
@@ -143,9 +142,11 @@ async function run(runId: string, rows: { id: number; payload: string }[]) {
       db.prepare("INSERT INTO outbox (run_id, prompt, reply, meta, created_at) VALUES (?, ?, ?, ?, ?)").run(runId, prompt, text, JSON.stringify(meta), Date.now());
       db.prepare("UPDATE events SET status = 'done', updated_at = ? WHERE run_id = ?").run(Date.now(), runId);
     });
+    if (sessionId) session = { id: sessionId, usd: result.total_cost_usd };
     cards.markHeard(store, ids);
     broadcast({ type: "commit", run_id: runId, reply: text, ...meta });
   } catch (err) {
+    session = undefined;
     const error = abort.signal.aborted ? "stopped" : err instanceof Error ? err.message : String(err);
     db.prepare("UPDATE events SET status = 'failed', error = ?, updated_at = ? WHERE run_id = ?").run(error, Date.now(), runId);
     broadcast({ type: "failed", run_id: runId, error });
