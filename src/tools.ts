@@ -437,7 +437,7 @@ export function notifyServer(owner: string, staged: Staged) {
     tools: [
       tool(
         "notify_owner",
-        `Tell ${owner} something from a routine or follow-up run: the brief itself, or what changed. The whole message goes here; nothing else from this run reaches them. An item in <ledger> that is still open is told as still open with the day <ledger> gives it ("still waiting, day N"); one done or answered since is left out. A source you couldn't read (a timeout, an error) is reported for you in a line after it, so leave it out; if that's all there is to say, don't call this.`,
+        `Tell ${owner} something from a routine or follow-up run: the brief itself, or what changed. The whole message goes here; nothing else from this run reaches them. Before telling an item in <ledger> again, check it's still open: its source since the item (its id says where), and done.md, where things that closed elsewhere are archived. One still open is told with the day <ledger> gives it ("still waiting, day N"); one done or answered since is left out. A source you couldn't read (a timeout, an error) is reported for you in a line after it, so leave it out; if that's all there is to say, don't call this.`,
         {
           text: z.string(),
           items: z
