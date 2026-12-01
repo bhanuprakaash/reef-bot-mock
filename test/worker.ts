@@ -1,4 +1,4 @@
-// Worker tests: node test/worker.ts
+// Worker tests: node test/worker.ts [name prefixes...], e.g. node test/worker.ts routine late
 // Starts src/server.ts as a child on temp data and bot folders, and drives it over HTTP and SSE with
 // real model calls. The bot's real memory is never touched (checked by hash).
 import assert from "node:assert/strict";
@@ -10,6 +10,8 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { seed } from "./scenarios.ts";
+import { loadBot, localDate, localTime, nextSlot, zoned } from "../src/bot.ts";
+import { loadSlack } from "../src/tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
 const realBot = path.join(root, "bots", "catchup");
@@ -35,26 +37,28 @@ const freePort = () =>
     });
   });
 
-// A temp data folder and a temp copy of the catch-up bot with seeded memory.
-function folders() {
+// A temp data folder and a temp copy of the catch-up bot with seeded memory, and these routines.
+function folders(routines: unknown[] = []) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-worker-"));
   temps.push(dir);
   const bot = path.join(dir, "bot");
   fs.mkdirSync(path.join(bot, "memory"), { recursive: true });
   for (const f of ["bot.json", "persona.md"]) fs.copyFileSync(path.join(realBot, f), path.join(bot, f));
   for (const [f, body] of Object.entries(seed)) fs.writeFileSync(path.join(bot, "memory", f), body);
+  const json = JSON.parse(fs.readFileSync(path.join(bot, "bot.json"), "utf8"));
+  fs.writeFileSync(path.join(bot, "bot.json"), JSON.stringify({ ...json, routines }));
   return { data: path.join(dir, "data"), bot };
 }
 type Folders = ReturnType<typeof folders>;
 
 // Detached, so the whole process group (the claude child too) can be killed at once.
-async function start(f: Folders) {
+async function start(f: Folders, extra: Record<string, string> = {}) {
   const port = await freePort();
   const env = { ...process.env };
-  for (const k of ["SLACK", "FRESH", "MEMORY", "DATA", "BOT_DIR", "PORT"]) delete env[k];
+  for (const k of ["SLACK", "FRESH", "MEMORY", "DATA", "BOT_DIR", "PORT", "TIMER_POLL_MS", "TIMER_GRACE_MIN", "BOT_TZ", "SESSION", "SLACK_FIXTURE"]) delete env[k];
   const child = spawn("node", [path.join(root, "src", "server.ts")], {
     detached: true,
-    env: { ...env, PORT: String(port), DATA: f.data, BOT_DIR: f.bot },
+    env: { ...env, PORT: String(port), DATA: f.data, BOT_DIR: f.bot, ...extra },
     stdio: ["ignore", "ignore", "inherit"],
   });
   servers.add(child);
@@ -103,6 +107,46 @@ function rows(f: Folders, sql: string): any[] {
   }
 }
 const status = (f: Folders) => rows(f, "SELECT id, status, attempts FROM events ORDER BY id");
+function exec(f: Folders, sql: string, ...args: any[]) {
+  const db = new DatabaseSync(path.join(f.data, "bot.db"));
+  try {
+    db.prepare(sql).run(...args);
+  } finally {
+    db.close();
+  }
+}
+const runs = (f: Folders) => fs.readFileSync(path.join(f.data, "runs.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+// A due routine: the scheduler (polling every 500 ms in these tests) fires it.
+const dueNow = (f: Folders) => exec(f, "UPDATE timers SET next_run_at = ? WHERE kind = 'routine'", Date.now());
+const tz = loadBot(realBot).timezone;
+const brief = (at = "08:30", target = "web") => ({
+  name: "morning-brief",
+  schedule: `daily ${at}`,
+  target,
+  prompt: "Morning brief: what I missed since the last brief, who's waiting on me, and what I promised that's due today.",
+});
+// The page's first message on connect.
+async function snapshot(s: { url: (p: string) => string }) {
+  const res = await fetch(s.url("/stream"));
+  const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  while (!buf.includes("\n\n")) buf += (await reader.read()).value;
+  reader.cancel();
+  return JSON.parse(buf.slice(buf.indexOf("data: ") + 6, buf.indexOf("\n\n")));
+}
+const LATE = /late|delay|asleep|missed|was due|scheduled for|earlier than|\d+\s*(min|minutes|hours?)\b/i;
+// A copy of the fake Slack fixture with one more message, arriving now (loadSlack moves the fixture
+// forward by whole weeks; the new message is written so it lands at now after that move).
+function slackWith(f: Folders, channel: string, user: string, text: string) {
+  const fixture = JSON.parse(fs.readFileSync(path.join(root, "fixtures", "slack.json"), "utf8"));
+  const week = 7 * 86_400_000;
+  const shift = Math.max(0, Math.floor((Date.now() - Date.parse(fixture.anchor)) / week)) * week;
+  fixture.channels[channel].messages.push({ ts: new Date(Date.now() - shift - 60_000).toISOString().slice(0, 16), user, text });
+  const file = path.join(f.data, "..", "slack.json");
+  fs.writeFileSync(file, JSON.stringify(fixture));
+  assert.ok(loadSlack(file).channels[channel].messages.at(-1)!.ts <= new Date().toISOString().slice(0, 16));
+  return file;
+}
 
 async function until(fn: () => boolean, ms = 180_000) {
   for (const t = Date.now(); Date.now() - t < ms; await sleep(100)) if (fn()) return;
@@ -242,12 +286,200 @@ const tests: [string, () => Promise<void>][] = [
       s.kill();
     },
   ],
+  [
+    "routine: a due routine runs alone in a fresh session, streams nothing, posts via notify_owner",
+    async () => {
+      const f = folders([brief()]);
+      const card = path.join(f.data, "approvals", "c1.json");
+      fs.mkdirSync(path.dirname(card), { recursive: true });
+      fs.writeFileSync(card, JSON.stringify({ id: "c1", at: new Date().toISOString(), channel: "#eng", text: "x", status: "discarded", told: false, surface: "web" }));
+      const s = await start(f, { TIMER_POLL_MS: "500" });
+      dueNow(f);
+      const run = await s.next("run_start");
+      assert.equal(run.label, 'Routine "morning-brief"');
+      const commit = await s.next("commit");
+      assert.ok(commit.reply.length > 40, `brief: ${commit.reply}`);
+      assert.equal(s.msgs.filter((m) => m.type === "text").length, 0, "a timer run's final message isn't streamed");
+      assert.deepEqual(rows(f, "SELECT source, status FROM events").map((r) => ({ ...r })), [{ source: "timer", status: "done" }]);
+      assert.deepEqual(rows(f, "SELECT target FROM outbox").map((r) => r.target), ["web"]);
+      const [t] = rows(f, "SELECT next_run_at, last_run_at FROM timers");
+      assert.equal(t.next_run_at, nextSlot("daily 08:30", Date.now(), tz), "next slot after now");
+      assert.ok(t.last_run_at > 0);
+      const prompt = runs(f)[0].prompt;
+      assert.match(prompt, /^\[Routine "morning-brief"\. Bhanu isn't in the chat: call notify_owner/m);
+      assert.doesNotMatch(prompt, /Scheduled for/, "on time: no late notice");
+      assert.doesNotMatch(prompt, /\[Update:/, "card outcomes wait for the chat");
+      assert.equal(JSON.parse(fs.readFileSync(card, "utf8")).told, false);
+      assert.ok(runs(f)[0].log.some((m: any) => m.type === "assistant" && m.message.content.some((b: any) => b.type === "tool_use" && b.name.endsWith("notify_owner"))));
+      const snap = await snapshot(s);
+      assert.deepEqual(snap.messages.map((m: any) => [m.who, m.meta?.label]), [["bot", 'Routine "morning-brief"']]);
+      console.log(`  brief: ${commit.reply.slice(0, 200).replace(/\n/g, " ")}…`);
+      s.kill();
+    },
+  ],
+  [
+    "late wake: a routine missed for 3 days fires once and says it's late; slack_dm goes to the stub; over half its interval late is skipped",
+    async () => {
+      const latest = Date.now() - 2 * 3_600_000;
+      const at = localTime(latest, tz);
+      const f = folders([brief(at, "slack_dm")]);
+      let s = await start(f);
+      s.kill();
+      // Asleep since 3 days before the latest missed slot.
+      const missed = zoned(`${localDate(latest, tz)} ${at}`, tz)!;
+      exec(f, "UPDATE timers SET next_run_at = ?", missed - 3 * 86_400_000);
+      s = await start(f);
+      await s.next("run_end");
+      await sleep(1500);
+      assert.equal(rows(f, "SELECT id FROM events").length, 1, "one run, no backfill");
+      assert.equal(JSON.parse(rows(f, "SELECT payload FROM events")[0].payload).scheduled_at, missed);
+      assert.match(runs(f)[0].prompt, /^\[Scheduled for .*; running late at .* \(Mac was asleep\/offline\)\. Mention briefly that this is late\.\]/);
+      const [out] = rows(f, "SELECT reply, target FROM outbox");
+      assert.equal(out.target, "slack_dm");
+      assert.match(out.reply, LATE, `says it's late: ${out.reply.slice(0, 200)}`);
+      assert.equal(s.msgs.filter((m) => m.type === "commit").length, 0, "not posted to the web chat");
+      const dm = fs.readFileSync(path.join(f.data, "slack_dm.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.deepEqual(dm.map((d) => d.text), [out.reply]);
+      assert.equal(rows(f, "SELECT next_run_at FROM timers")[0].next_run_at, nextSlot(`daily ${at}`, Date.now(), tz));
+      s.kill();
+      // Stale: latest missed slot 14 hours ago, more than half a day.
+      const old = Date.now() - 14 * 3_600_000;
+      fs.writeFileSync(path.join(f.bot, "bot.json"), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(f.bot, "bot.json"), "utf8")), routines: [brief(localTime(old, tz))] }));
+      s = await start(f);
+      s.kill();
+      exec(f, "UPDATE timers SET next_run_at = ?", zoned(`${localDate(old, tz)} ${localTime(old, tz)}`, tz)!);
+      s = await start(f);
+      await sleep(2500);
+      assert.equal(rows(f, "SELECT id FROM events").length, 1, "stale routine skipped");
+      assert.ok(rows(f, "SELECT next_run_at FROM timers")[0].next_run_at > Date.now());
+      s.kill();
+    },
+  ],
+  [
+    "follow-up: set from chat; fires with nothing new → silent; Slack changes → fires → tells you",
+    async () => {
+      const f = folders();
+      let s = await start(f, { TIMER_POLL_MS: "500" });
+      await s.post("/chat", { id: "f", text: "Ravi asked me about pairing on the billing migration. I'll answer him later. Check tomorrow at 9am whether he's written anything more, and only tell me if he has." });
+      await s.next("commit");
+      const [t] = rows(f, "SELECT * FROM timers WHERE kind = 'followup'");
+      assert.ok(t, "a follow-up was set");
+      assert.equal(t.next_run_at, zoned(`${localDate(Date.now() + 86_400_000, tz)} 09:00`, tz), `due tomorrow 09:00: ${t.name}: ${t.prompt}`);
+      assert.equal(t.enabled, 1);
+      exec(f, "UPDATE timers SET next_run_at = ? WHERE id = ?", Date.now(), t.id);
+      await s.next("run_end");
+      assert.equal(rows(f, "SELECT id FROM outbox").length, 1, "silent: no outbox row");
+      assert.deepEqual(rows(f, "SELECT status FROM events WHERE source = 'timer'").map((r) => r.status), ["done"]);
+      assert.equal(rows(f, `SELECT enabled FROM timers WHERE id = '${t.id}'`)[0].enabled, 0);
+      assert.equal(s.msgs.filter((m) => m.type === "commit").length, 1);
+      s.kill();
+      // Ravi writes again; the same follow-up, due again.
+      const fixture = slackWith(f, "D_RAVI", "U_RAVI", "Following up: does Tuesday 3pm work for pairing on the billing migration? I can also do Wednesday.");
+      exec(f, "INSERT INTO timers (id, kind, name, prompt, schedule, target, next_run_at, enabled, created_at) VALUES ('f99', 'followup', ?, ?, NULL, 'web', ?, 1, ?)", t.name, t.prompt, Date.now(), t.created_at);
+      s = await start(f, { SLACK_FIXTURE: fixture });
+      const told = await s.next("commit");
+      assert.match(told.reply, /Ravi/, `tells you: ${told.reply}`);
+      assert.match(told.reply, /Tuesday|Wednesday|3 ?pm/i);
+      const snap = await snapshot(s);
+      assert.deepEqual(snap.messages.map((m: any) => m.who), ["you", "bot", "bot"], "the silent run left nothing");
+      s.kill();
+    },
+  ],
+  [
+    "isolation: a timer due during a chat waits for the chat's messages, runs in its own session, doesn't take over the chat's",
+    async () => {
+      const f = folders([brief()]);
+      const s = await start(f, { TIMER_POLL_MS: "500" });
+      const a = await s.post("/chat", { id: "a", text: "What did I promise Priya?" });
+      await s.next("run_start");
+      dueNow(f);
+      await until(() => rows(f, "SELECT id FROM events WHERE source = 'timer'").length === 1);
+      const b = await s.post("/chat", { id: "b", text: "And who is she?" });
+      await s.next("commit", 3);
+      const starts = s.msgs.filter((m) => m.type === "run_start");
+      const [timer] = rows(f, "SELECT id FROM events WHERE source = 'timer'");
+      assert.deepEqual(starts.map((m) => m.events), [[a.event], [b.event], [timer.id]], "chat first, then the timer");
+      const [r1, r2, r3] = runs(f);
+      assert.deepEqual([r1.source, r2.source, r3.source], ["chat", "chat", "timer"]);
+      assert.equal(r2.session, r1.session, "the chat resumed its own session");
+      assert.notEqual(r3.session, r1.session, "the timer ran in a fresh session");
+      const c = await s.post("/chat", { id: "c", text: "Thanks. Anything else from her?" });
+      await s.next("commit", 4);
+      assert.equal(runs(f)[3].session, r1.session, "after the timer, the chat still resumes its own session");
+      assert.ok(c.event);
+      s.kill();
+    },
+  ],
+  [
+    "cache: a timer run's requests use the 5-minute cache, a chat's the 1-hour one (capture proxy)",
+    async () => {
+      const f = folders([brief()]);
+      const proxyPort = await freePort();
+      const proxy = spawn("node", [path.join(root, "src", "proxy.ts")], { detached: true, env: { ...process.env, DATA: f.data, PROXY_PORT: String(proxyPort) }, stdio: "ignore" });
+      servers.add(proxy);
+      await sleep(1000);
+      const s = await start(f, { TIMER_POLL_MS: "500", ANTHROPIC_BASE_URL: `http://127.0.0.1:${proxyPort}` });
+      await s.post("/chat", { id: "c", text: "What did I promise Priya?" });
+      await s.next("commit");
+      dueNow(f);
+      await until(() => s.msgs.filter((m) => ["commit", "run_end"].includes(m.type)).length >= 2);
+      s.kill();
+      process.kill(-proxy.pid!, "SIGKILL");
+      servers.delete(proxy);
+      const dir = path.join(f.data, "captures");
+      const calls = fs
+        .readdirSync(dir)
+        .map((n) => JSON.parse(fs.readFileSync(path.join(dir, n), "utf8")))
+        .filter((c) => c.method === "POST" && String(c.url).startsWith("/v1/messages") && c.body?.messages);
+      const isTimer = (c: any) => JSON.stringify(c.body.messages).includes('[Routine \\"morning-brief\\"');
+      const timer = calls.filter(isTimer);
+      const chat = calls.filter((c) => !isTimer(c));
+      assert.ok(timer.length && chat.length, `${timer.length} timer and ${chat.length} chat requests`);
+      const ttls = (c: any) => [...JSON.stringify(c.body).matchAll(/"cache_control":(\{[^}]*\})/g)].map((m) => m[1]);
+      for (const c of chat) assert.ok(ttls(c).length && ttls(c).every((t) => t.includes('"ttl":"1h"')), `chat: ${ttls(c)}`);
+      for (const c of timer) assert.ok(ttls(c).length && ttls(c).every((t) => !t.includes("ttl") || t.includes('"ttl":"5m"')), `timer: ${ttls(c)}`);
+      for (const c of calls) assert.match(JSON.stringify(c.body.messages), /\[Now: \w{3}, \w{3} \d+, \d{4}, \d\d:\d\d /);
+      for (const c of calls) assert.doesNotMatch(JSON.stringify(c.body.system), /Today is/);
+      console.log(`  ${chat.length} chat requests: ${[...new Set(chat.flatMap(ttls))].join(" ")}; ${timer.length} timer requests: ${[...new Set(timer.flatMap(ttls))].join(" ")}`);
+    },
+  ],
+  [
+    "remember: a saved line carries the owner's date, not UTC's",
+    async () => {
+      const zone = "Pacific/Kiritimati"; // UTC+14: its date differs from UTC's for 14 hours a day
+      const f = folders();
+      const s = await start(f, { BOT_TZ: zone });
+      await s.post("/chat", { id: "r", text: "Remember that I prefer code reviews on Thursday mornings." });
+      await s.next("commit");
+      const saved = fs.readdirSync(path.join(f.bot, "memory")).filter((n) => n.endsWith(".md")).map((n) => fs.readFileSync(path.join(f.bot, "memory", n), "utf8")).join("\n");
+      const local = localDate(Date.now(), zone);
+      assert.match(saved, new RegExp(`- ${local}: .*Thursday`, "i"));
+      console.log(`  saved as ${local}; UTC date ${new Date().toISOString().slice(0, 10)}`);
+      s.kill();
+    },
+  ],
+  [
+    "cards: a card answered on one page shows its outcome on every open page",
+    async () => {
+      const f = folders();
+      fs.mkdirSync(path.join(f.data, "approvals"), { recursive: true });
+      fs.writeFileSync(path.join(f.data, "approvals", "c2.json"), JSON.stringify({ id: "c2", at: new Date().toISOString(), channel: "#eng", text: "x", status: "pending", told: false, surface: "web" }));
+      const s = await start(f);
+      const other = await snapshot(s);
+      assert.deepEqual(other.cards.map((c: any) => c.id), ["c2"]);
+      await s.post("/approve", { id: "c2", action: "discard" });
+      const msg = await s.next("card_updated", 1, 5000);
+      assert.equal(msg.card.status, "discarded");
+      s.kill();
+    },
+  ],
 ];
 
 const before = hashDir(realMemory);
 let failed = 0;
 try {
-  for (const [name, fn] of tests) {
+  const only = process.argv.slice(2);
+  for (const [name, fn] of tests.filter(([n]) => !only.length || only.some((o) => n.startsWith(o)))) {
     try {
       await fn();
       console.log(`PASS ${name}`);

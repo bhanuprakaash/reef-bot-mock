@@ -16,13 +16,15 @@ npm test           # battle tests; see docs/testing.md
 ```
 
 Settings: `BOT=catchup` (folder under `bots/`), `MEMORY=push|pull|hybrid`, `MEMORY_AT=message|system`,
-`SESSION=auto|resume|recent|fresh`, `ROLL_IDLE_MIN`, `ROLL_TOKENS`, `PORT`. `DATA` (default
+`SESSION=auto|resume|recent|fresh`, `ROLL_IDLE_MIN`, `ROLL_TOKENS`, `PORT`, `TIMER_POLL_MS`,
+`TIMER_GRACE_MIN`, `BOT_TZ`, `SLACK_FIXTURE`. Routines and the owner's `timezone` go in `bot.json`. `DATA` (default
 `data/`) and `BOT_DIR` (default `bots/<BOT>`) move the server's folders; `FRESH=1` clears the
 saved messages and replies on start. Real Slack reuses the Claude Slack plugin's sign-in from
 Claude Code.
 
 To see what goes to Anthropic: `npm run proxy`, then start `src/server.ts` with
-`ANTHROPIC_BASE_URL=http://127.0.0.1:4600`. Requests land in `data/captures/`.
+`ANTHROPIC_BASE_URL=http://127.0.0.1:4600`. Requests land in `data/captures/` (`PROXY_PORT` and
+`DATA` move them).
 
 `data/` holds run logs and captures with your email and Slack content. It's git-ignored.
 
@@ -31,12 +33,12 @@ To see what goes to Anthropic: `npm run proxy`, then start `src/server.ts` with
 ```text
 core.md            core prompt shared by every bot
 bots/<name>/       bot.json (model, effort, memory mode), persona.md, memory/*.md, memory/progress/*.md
-src/bot.ts         one bot turn: query() with lean options, tools, approvals
-src/tools.ts       fake Slack and memory tools (in-process MCP servers)
-src/server.ts      chat server: message inbox (bot.db), one worker, SSE stream, approval cards, run log
+src/bot.ts         one bot turn: query() with lean options, tools, approvals; the owner's clock
+src/tools.ts       fake Slack, memory, progress, timer and notify_owner tools (in-process MCP servers)
+src/server.ts      chat server: message inbox and timers (bot.db), scheduler, one worker, SSE stream, approval cards, run log
 src/proxy.ts       capture proxy
 index.html         chat page
-test/              scenarios.ts (tuning), heldout.ts, run.ts (runner, checks, judge), worker.ts (server)
+test/              scenarios.ts (tuning), heldout.ts, run.ts (runner, checks, judge), worker.ts (server, timers)
 fixtures/          fake Slack snapshot
 docs/              design, testing, lessons, research
 ```

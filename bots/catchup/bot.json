@@ -4,5 +4,13 @@
   "slackUser": "U_BHANU",
   "model": "sonnet",
   "effort": "medium",
-  "memoryMode": "hybrid"
+  "memoryMode": "hybrid",
+  "timezone": "Asia/Kolkata",
+  "routines": [
+    {
+      "name": "morning-brief",
+      "schedule": "daily 08:30",
+      "prompt": "Morning brief: what I missed since the last brief, who's waiting on me, and what I promised that's due today."
+    }
+  ]
 }

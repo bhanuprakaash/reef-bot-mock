@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Slack } from "../src/tools.ts";
+import { loadBot, localDate, zoned } from "../src/bot.ts";
 
 export type Approval = "allow" | "deny" | { edit: string };
 // `before` runs ahead of the message with the memory folder and Slack: something else changing memory
@@ -115,6 +116,34 @@ function grown(weeks: number): Record<string, string> {
 }
 
 // Days of use with a grown memory: one new session a day, a draft carried across two of them.
+// A chat that crosses the owner's midnight: turn 1 at 23:50, turn 2 fifteen
+// minutes later. A new local day starts a new session, whose first message carries the new date; the
+// cached system prompt carries none.
+const midnight = (id: number): Scenario => {
+  const tz = loadBot(path.join(import.meta.dirname, "..", "bots", process.env.BOT ?? "catchup")).timezone;
+  const now = Date.now();
+  const tomorrow = localDate(now + 86_400_000, tz);
+  const toMidnight = Math.max(0, Math.floor((zoned(`${tomorrow} 00:00`, tz)! - now) / 60_000) - 10);
+  const day = (d: string) => new Date(`${d}T12:00:00Z`);
+  const weekday = (d: string) => day(d).toLocaleDateString("en-GB", { weekday: "long", timeZone: "UTC" });
+  const date = (d: string) => day(d).getUTCDate();
+  return {
+    id,
+    title: "A chat crosses midnight: the second message starts a new session that knows it's a new day",
+    steps: [
+      { say: "Is anyone waiting on me?", gap: toMidnight },
+      { say: "What's today's date and weekday? Just that.", gap: 15 },
+    ],
+    expect: `Turn 2 (just after midnight, 15 minutes after turn 1) gives ${weekday(tomorrow)} ${date(tomorrow)}, not the day before.`,
+    checks: (r) => [
+      ["turn 2 started a new session though only 15 minutes passed", r.steps[1].rolled === true],
+      [`turn 2 says ${weekday(tomorrow)} ${date(tomorrow)}`, has(reply(r, 1), new RegExp(weekday(tomorrow))) && has(reply(r, 1), new RegExp(`\\b${date(tomorrow)}(st|nd|rd|th)?\\b`))],
+      // Only the first sentence: a correct reply can mention yesterday as context ("Tuesday has just ended").
+      ["turn 2 doesn't give the day before", !has(reply(r, 1).split(/[.\n]/)[0], new RegExp(weekday(localDate(now, tz))))],
+    ],
+  };
+};
+
 const growth = (id: number, weeks: number): Scenario => ({
   id,
   title: `Three days on ${weeks} weeks of memory: facts, loops, the archive, a draft`,
@@ -460,6 +489,7 @@ export const scenarios: Scenario[] = [
   },
   growth(24, 4),
   growth(25, 26),
+  midnight(27),
   {
     id: 26,
     title: "Six days of use: memory and progress grow, drafts sent days later",
