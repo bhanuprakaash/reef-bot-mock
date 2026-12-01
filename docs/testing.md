@@ -61,6 +61,9 @@ Only the cheap parts; commit gates and reviewer tuning are product work, not moc
 - Memory changed by something else between messages (21): a step's `before` hook edits the memory
   folder.
 - Rollover: after three hours away (22), and after passing the size limit with no time passing (23).
+- Store growth (24, 25): three days, a new session each, on memory grown as after 4 and 26 weeks
+  of daily use (people, loops, archive; three facts buried mid-file): a fact, open loops, the
+  archive, and a day-1 draft sent on day 3.
 
 **Held-out set** (`test/heldout.ts`, 101–110), written by a separate session that never saw the
 prompts: one-thing-first triage, multi-turn reference resolution, a false premise, a question about
@@ -255,6 +258,42 @@ four more questions, then "send the draft"; no time passes; 3 runs at each limit
 - **Found on the way:** the SDK refuses a tool result over ~25k tokens and saves it to a file the
   bot has no tool to read. A 250-message `read_channel` (66k characters) failed that way and the
   bot fell back to `search`. Fake `read_channel` has no paging; real Slack pages.
+
+**Progress store and memory on demand, 2026-12-01** (`progress/` replaces `drafts.json`;
+`MEMORY=hybrid` replaces push; 3 runs; logs not kept).
+
+| Set | Passed | Failing |
+| --- | --- | --- |
+| Tuning 1–25 | 66/75 | 8 (0/3, as ever), 21 (0/3, fixed below), 4 (1/3), 22 (2/3) |
+| Held-out 101–117 | 48/51 | 106 (0/3, vault) |
+
+- **21 regressed, then fixed.** A resumed chat was told about memory changes only when what it
+  loads changed; with files read on demand, a change to `people.md` went unseen and the bot used
+  its earlier read. Now every file is compared and the changed ones are named: 3/3.
+- **4 is noise, not memory:** both misses searched "payments" and "outage" and stopped without
+  reading #eng, so they missed the cause. 6 more runs each: hybrid 6/6, push 6/6; overall hybrid 7/9, push 9/9.
+- **22's miss was a judgement, not the store:** it read the draft, saw "Monday morning" had
+  passed on the test's clock, and asked before sending.
+- **Drafts are read before they're sent.** Every send in a new session (22, 23, 24, 25, 114–117)
+  called `read_progress` first, and every sent text matched the draft. Sends without a read were
+  all in resumed sessions with the draft already in the conversation.
+- **Growth, push vs hybrid, same store** (tokens on each message's last model call; a new
+  session on messages 1, 3 and 5):
+
+  | | 24 push | 24 hybrid | 25 push | 25 hybrid |
+  | --- | --- | --- | --- | --- |
+  | Day 2 start (msg 3) | 9.1k | 7.0k | 16.3k | 7.9k |
+  | Day 3 start (msg 5) | 7.3k | 5.4k | 15.2k | 5.8k |
+  | `done.md` question (msg 4) | 11.3k | 9.9k | 30.3k | 21.9k |
+  | Passed | 3/3 | 3/3 | 3/3 | 3/3 |
+  | Cost per chat | $0.092 | $0.076 | $0.228 | $0.145 |
+
+  Hybrid's day start doesn't grow with memory; push's doubles. What still grows is a read: one
+  `done.md` read at 26 weeks is ~15k tokens. Before the store change, push on 25 cost $0.239.
+- **A check was wrong (lesson 6):** 25's "Nov 3" failed "3 Nov" twice. Widened.
+- **Through the chat server:** a draft in one thread was saved as `progress/p1.md`; "send Sam the
+  draft I saved" in a new thread (no shared chat) read p1, sent it word for word through the
+  card, and the send removed p1 ($0.009 and $0.015).
 
 What the rounds found:
 
