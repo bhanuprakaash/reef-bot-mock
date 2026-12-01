@@ -7,7 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { loadBot, runTurn } from "../src/bot.ts";
-import { loadSlack } from "../src/tools.ts";
+import * as cards from "../src/approvals.ts";
+import { loadSlack, postMessage } from "../src/tools.ts";
 import { scenarios, seed, type Check, type Run, type Scenario, type StepResult } from "./scenarios.ts";
 
 const root = path.join(import.meta.dirname, "..");
@@ -43,6 +44,7 @@ async function play(sc: Scenario, n: number) {
     const extra = sc.memory?.[file];
     fs.writeFileSync(path.join(memoryDir, file), extra ? body.split("\n")[0] + "\n" + extra : body);
   }
+  const store = { dir: fs.mkdtempSync(path.join(os.tmpdir(), `reef-cards-${sc.id}-${n}-`)), memoryDir, owner: bot.owner };
   const slack = loadSlack(path.join(root, "fixtures", "slack.json"));
   sc.slack?.(slack);
   const original = new Set(Object.values(slack.channels).flatMap((c) => c.messages));
@@ -58,11 +60,14 @@ async function play(sc: Scenario, n: number) {
   for (const step of sc.steps) {
     later += step.gap ?? 0;
     const plan = [...(step.approve ?? [])];
-    const res: StepResult & { final?: string } = { say: step.say, reply: "", tools: [], approvals: [], unexpected: 0, memory: {}, usd: 0, ms: 0 };
+    const told = cards.outcomes(store);
+    const prompt = told ? `${told}\n\n${step.say}` : step.say;
+    const res: StepResult & { final?: string } = { say: prompt, reply: "", tools: [], approvals: [], unexpected: 0, memory: {}, usd: 0, ms: 0 };
     step.before?.(memoryDir, slack);
     // Messages a step adds to Slack arrived from others; only the bot's sends count as sent.
     for (const c of Object.values(slack.channels)) for (const m of c.messages) counted.add(m);
     const started = Date.now();
+    const created: string[] = [];
     const turn = await runTurn({
       bot,
       botDir,
@@ -72,19 +77,25 @@ async function play(sc: Scenario, n: number) {
       sessionId,
       history: steps.map((s) => ({ say: s.say, reply: s.final || s.reply })),
       at: Date.now() + later * 60_000,
-      prompt: step.say,
+      prompt,
+      pending: cards.pendingBlock(store),
       emit: (e) => {
         if (e.type === "text") res.reply += e.text;
         if (e.type === "tool") res.tools.push({ name: String(e.name), input: e.input });
       },
-      approve: async (tool, input) => {
-        const answer = plan.shift();
-        if (!answer) res.unexpected++;
-        res.approvals.push({ tool, input, answer: answer ? JSON.stringify(answer) : "unplanned: deny" });
-        if (answer === "allow") return { behavior: "allow", updatedInput: input };
-        if (answer && typeof answer === "object") return { behavior: "allow", updatedInput: { ...input, text: answer.edit } };
-        return { behavior: "deny", message: `${bot.owner} declined.` };
+      approve: (id, tool, input) => {
+        cards.create(store, id, `test-${sc.id}-${n}`, input);
+        res.approvals.push({ tool, input, answer: "" });
+        created.push(id);
       },
+    });
+    // The run ends at each card; the answer comes after it, as a click would.
+    created.forEach((id, i) => {
+      const answer = plan.shift();
+      if (!answer) res.unexpected++;
+      res.approvals[i].answer = `card, answered after the turn: ${answer ? JSON.stringify(answer) : "unplanned: deny"}`;
+      const send = !!answer && answer !== "deny";
+      cards.answer(store, id, { send, text: typeof answer === "object" ? answer.edit : undefined }, (c, body) => postMessage(slack, bot.owner, c.channel, body, c.reply_to));
     });
     const sameSession = turn.sessionId === sessionId;
     sessionId = turn.sessionId;
@@ -121,6 +132,7 @@ async function play(sc: Scenario, n: number) {
   const checks: Check[] = [...sc.checks(run), [`links come from what it read${made.length ? `: ${made.join(" ")}` : ""}`, made.length === 0]];
 
   fs.rmSync(memoryDir, { recursive: true, force: true });
+  fs.rmSync(store.dir, { recursive: true, force: true });
   const judged = await judge(sc, run).catch((e) => ({ error: String(e) }));
   const record = { scenario: sc.id, title: sc.title, session: process.env.SESSION ?? "default", memoryMode, model: bot.model, checks, judge: judged, run, logs };
   fs.writeFileSync(path.join(out, `${String(sc.id).padStart(3, "0")}-${n}.json`), JSON.stringify(record, null, 2));
