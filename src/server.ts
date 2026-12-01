@@ -175,7 +175,13 @@ const readBody = (req: http.IncomingMessage) =>
   new Promise<any>((resolve) => {
     let s = "";
     req.on("data", (c) => (s += c));
-    req.on("end", () => resolve(s ? JSON.parse(s) : {}));
+    req.on("end", () => {
+      try {
+        resolve(JSON.parse(s || "{}") ?? {});
+      } catch {
+        resolve({});
+      }
+    });
   });
 const json = (res: http.ServerResponse, body: unknown, status = 200) =>
   res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -184,6 +190,7 @@ http
   .createServer(async (req, res) => {
     if (req.method === "POST" && req.url === "/chat") {
       const { id, text } = await readBody(req);
+      if (typeof text !== "string" || !text.trim() || (id !== undefined && typeof id !== "string")) return json(res, { error: "text must be a non-empty string; id a string" }, 400);
       const sourceId = id ?? crypto.randomUUID();
       const now = Date.now();
       const { changes } = db
