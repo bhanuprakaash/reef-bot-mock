@@ -140,7 +140,8 @@ async function run(runId: string, rows: { id: number; payload: string }[]) {
     const text: string = result.result || reply;
     transaction(() => {
       db.prepare("INSERT INTO outbox (run_id, prompt, reply, meta, created_at) VALUES (?, ?, ?, ?, ?)").run(runId, prompt, text, JSON.stringify(meta), Date.now());
-      db.prepare("UPDATE events SET status = 'done', updated_at = ? WHERE run_id = ?").run(Date.now(), runId);
+      const { changes } = db.prepare("UPDATE events SET status = 'done', updated_at = ? WHERE run_id = ?").run(Date.now(), runId);
+      if (changes !== rows.length) throw new Error(`committed ${changes} of ${rows.length} events`);
     });
     if (sessionId) session = { id: sessionId, usd: result.total_cost_usd };
     cards.markHeard(store, ids);
