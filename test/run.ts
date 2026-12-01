@@ -60,7 +60,8 @@ async function play(sc: Scenario, n: number) {
   for (const step of sc.steps) {
     later += step.gap ?? 0;
     const plan = [...(step.approve ?? [])];
-    const told = cards.outcomes(store);
+    const { lines: told, ids: heard } = cards.outcomes(store);
+    cards.markHeard(store, heard);
     const prompt = told ? `${told}\n\n${step.say}` : step.say;
     const res: StepResult & { final?: string } = { say: prompt, reply: "", tools: [], approvals: [], unexpected: 0, memory: {}, usd: 0, ms: 0 };
     step.before?.(memoryDir, slack);
@@ -84,7 +85,7 @@ async function play(sc: Scenario, n: number) {
         if (e.type === "tool") res.tools.push({ name: String(e.name), input: e.input });
       },
       approve: (id, tool, input) => {
-        cards.create(store, id, `test-${sc.id}-${n}`, input);
+        cards.create(store, id, input);
         res.approvals.push({ tool, input, answer: "" });
         created.push(id);
       },

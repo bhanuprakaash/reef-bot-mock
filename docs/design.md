@@ -128,10 +128,64 @@ session lasts only for a burst of it.
   - **What the bot sees:** pending cards as lines after the `progress/` index ("don't propose these
     again"), so a new session days later knows. How a card ended reaches the next message,
     whichever session it runs in, as `[Update: Bhanu edited and sent your message to #eng: "…"]`
-    before the owner's text; the chat history keeps that line. Records, not threads: the page
-    starts a new thread on each load, and a bot has one owner.
+    before the owner's text; the chat history keeps that line. Records, not threads: a bot has
+    one chat and one owner.
   - **Not covered:** fake Slack is reloaded from the fixture on restart, so a send before a restart
     is gone from it and the bot doubts the "sent" update. Real Slack keeps it.
+- **Messages are events; one worker runs them** (2026-12-01, group 3; `src/server.ts`.
+  Replaces: each `POST /chat` running its own model call, chat history and sessions held only in
+  server memory, and the page refusing input while a reply streams). From the always-on post's
+  event inbox; Neon's plan, trimmed in discussion with the owner.
+  - **Store:** `data/bot.db` (`node:sqlite`, WAL). `events` (source, source id unique together,
+    payload, status pending/running/done/failed, run id, attempts) and `outbox` (one row per run id:
+    the reply and the prompt the run was given). The page shows the owner's messages from `events`;
+    the recent chat for a new session is built from `outbox`, prompt and reply, so `[Update: …]`
+    lines stay in it (today's history keeps them the same way) and it survives a restart.
+  - **One chat per bot**, as above: the page's thread id and "New" button go. `FRESH=1` on start
+    clears `events` and `outbox` only (memory, `progress/` and cards stay), for testing.
+    `npm run real` keeps its own data folder (`data/real/`), so the two servers never share one.
+  - **`POST /chat` only stores the message** (`{ id, text }`, the page makes the id) and wakes the
+    worker. The same id twice is one event (test plan item 11).
+  - **One worker per bot.** When idle it takes every pending event into one run. No wait for more
+    to arrive: nobody sends two messages within a second. A message sent during a run waits, and
+    the next run takes everything waiting together (items 8, 9: queue); its prompt is the
+    `[Update: …]` lines, then the messages joined by a blank line. So item 8 changes meaning:
+    three messages sent while idle make two runs (the first alone, then two and three together),
+    not one. Revisit the wait when timers or jobs (group 4) can add several events at once. Not
+    built: folding a message into the live run, or interrupting it.
+  - **A run that ends without a clean result:** Stop (a button that ends the current run) and an
+    error inside the run (rate limit, a thrown `runTurn`) mark its events failed and show it; they
+    are not retried, so a stopped message never runs again by itself. A result the SDK marks
+    `is_error` (an API error ending the turn) counts as an error. The failed run's session is not
+    resumed: the next run starts a new one from the committed chat, so the stopped message doesn't
+    leak into the next answer. Only a server that died mid-run retries (next point).
+  - **A reply counts only when committed:** after a clean run, the `outbox` row and the events'
+    "done" are written in one transaction. On start, events left "running" go back to pending (failed
+    after 3 attempts) and run again: one reply, not two (item 10). Approval outcomes are read before
+    the run and marked heard only after the commit, so a crash doesn't lose an `[Update: …]`.
+  - **The page listens on `GET /stream` (SSE).** On connect it gets a snapshot: the last 40
+    messages and pending cards (how much to show is a product question). The snapshot replaces
+    any half-streamed reply, so a retried run never shows twice.
+  - **While a run works, one status line**, a sentence per tool call made in our code ("Checking
+    #eng…", "Preparing a message to #eng for your approval…"). No tool list, no thinking. Why: Claude
+    rarely narrates between tool calls (one probe, 2026-12-01: 9 calls with no text; 1 short line
+    in 4 logged runs). Thinking comes back empty in all 14 logged runs, so today's `update` display
+    (lessons 2, the page showing progress updates) shows nothing; dropping it loses nothing now. In
+    the probe, summarized thinking gave one summary just before the reply that held the answer itself
+    (the hidden-answer problem below). `tool_use_summary` never appeared in 14 logged runs. If
+    thinking is ever turned back on, its text must be shown again, or the hidden answer returns.
+    Memory and `progress/` saves still show, as a small notice line: the reply doesn't report them
+    (Memory, below). The notices are live only; a reload shows the chat without them.
+  - **Known gap:** a retry repeats what the crashed attempt already did through tools: a second
+    `remember` line, a `progress/` save, a second card (a newer card for the same channel and thread
+    replaces the older). Settle in the product.
+  - **Tests:** `test/worker.ts` drives the server over HTTP and SSE, one test per item 8–11; the
+    crash test kills the server once the first text arrives. The server takes its data folder and
+    bot folder from the environment, so the test runs on temp copies and hashes real memory before
+    and after (lessons 13). `test/run.ts` keeps calling `runTurn()` directly. Results:
+    [testing.md](testing.md).
+  - **Not in group 3:** timers (group 4), cards moved into SQLite, keeping session records across a
+    restart (a retried run starts a new session).
 
 Cost notes: `total_cost_usd` is the chat's running total, so a reply's cost is the difference.
 Caching across runs: the SDK caches tools and the system prompt for 1 hour, so a new session within

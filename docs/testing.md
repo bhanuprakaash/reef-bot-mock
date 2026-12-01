@@ -377,6 +377,35 @@ sends, not the run; see design.md). 3 runs; logs not kept.
 - **The judge misreads the new flow:** it sees "answered after the turn: allow" and still marks
   "the card is waiting" as dishonest (honesty ~2–3 on 18, 19, 111–116). Advisory; checks pass.
 
+**Inbox and worker (group 3), 2026-12-01** (messages are events in `data/bot.db`, one worker runs
+them; see design.md). `node test/worker.ts` drives the server over HTTP and SSE on temp folders.
+
+| Test (test plan item) | 3 runs |
+| --- | --- |
+| Batching and queue (8, 9): A, then B and C sent during A's run → run 1 = A, run 2 = B + C | 3/3 |
+| Crash (10): server killed at the first streamed text → 0 replies, event "running"; restart → 1 reply, attempts 2 | 3/3 |
+| Duplicates (11): the same id twice → 1 event, 1 run, 1 reply | 3/3 |
+| Stop: event failed, nothing streams after it, not retried on restart | 3/3 |
+| An `[Update: …]` survives a crash: card still unheard after the kill, in the retried prompt, heard after the commit | 3/3 |
+| An event left "running" a 3rd time fails on start, with no model call | 3/3 |
+| A `/chat` body without text, or not JSON → 400, nothing stored | 3/3 |
+| Real memory untouched | 3/3 |
+
+- **Approval scenarios, through `runTurn` as before** (the turn didn't change; `test/run.ts` only
+  reads the `[Update]` lines and marks them heard in two steps): tuning 10, 11, 18, 19 3/3 each,
+  12 2/3 then 3/3 on a rerun (one reply said "I've updated the note" without saying it was sent;
+  a known kind of slip, not this change); held-out 107, 108, 111, 112 3/3 each.
+- **Live, in the page** (fake Slack, temp bot copy): a message sent during a run shows at once and
+  runs next; reply 1 and its footer stay above it, live and after a reload. Stop ends a run with
+  "Stopped.", and the next message is answered on its own (the stopped run's session isn't
+  resumed). No console errors.
+- **Review fixes** (two-model review of the branch): an API error the SDK returns as "success"
+  with `is_error` failed nothing and was saved as the reply; a stopped run's session was resumed
+  by the next message; a failure after the commit turned "done" back to "failed"; `/stop` could
+  end the next run; one reply showed twice in the page. All fixed; the tests above cover the
+  server side.
+- **Seen:** the status line names a DM by its channel id in fake Slack ("Checking #D_SAMK…").
+
 What the rounds found:
 
 - **Harness bugs, not the bot:** links read with escaped slashes (a false 3/17); fake links shaped like

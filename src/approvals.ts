@@ -8,7 +8,6 @@ import { dropSentDraft, matchingDrafts, progressFile } from "./tools.ts";
 export type Status = "pending" | "answered" | "sent" | "discarded" | "stale" | "replaced" | "maybe_sent";
 export type Card = {
   id: string; // the send's tool_use_id
-  thread: string;
   at: string;
   channel: string;
   reply_to?: string;
@@ -37,10 +36,9 @@ export const list = (s: Store): Card[] =>
 const hash = (p: string) => (fs.existsSync(p) ? crypto.createHash("sha1").update(fs.readFileSync(p)).digest("hex") : "");
 const channelOf = (c: string) => c.replace(/^#/, "");
 
-export function create(s: Store, id: string, thread: string, input: Record<string, unknown>) {
+export function create(s: Store, id: string, input: Record<string, unknown>) {
   const card: Card = {
     id,
-    thread,
     at: new Date().toISOString(),
     channel: String(input.channel),
     ...(input.reply_to ? { reply_to: String(input.reply_to) } : {}),
@@ -105,9 +103,15 @@ const outcome = (s: Store, c: Card) =>
     maybe_sent: `the send to ${c.channel} may have gone out before a restart; check Slack`,
   })[c.status as "sent"];
 
-// What the bot hasn't heard yet, as lines to put before the next message. Marks them heard.
+// What the bot hasn't heard yet, as lines to put before the next message, and the cards they came from.
 export function outcomes(s: Store) {
   const done = list(s).filter((c) => !c.told && c.status !== "pending" && c.status !== "answered");
-  for (const c of done) write(s, { ...c, told: true });
-  return done.map((c) => `[Update: ${outcome(s, c)}]`).join("\n");
+  return { lines: done.map((c) => `[Update: ${outcome(s, c)}]`).join("\n"), ids: done.map((c) => c.id) };
+}
+
+export function markHeard(s: Store, ids: string[]) {
+  for (const id of ids) {
+    const card = get(s, id);
+    if (card) write(s, { ...card, told: true });
+  }
 }
