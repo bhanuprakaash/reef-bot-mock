@@ -163,6 +163,13 @@ function down(f: Folders, name: "slack" | "gmail", fault = "timeout") {
   return file;
 }
 const bookmark = (f: Folders, source: string) => rows(f, `SELECT since FROM bookmarks WHERE source = '${source}'`)[0]?.since;
+const ledger = (f: Folders) => rows(f, "SELECT * FROM ledger ORDER BY first_reported");
+// Sam Kumar asks for the on-call schedule `ago` ms back; his message's ledger id as the bot sees it.
+function samAsks(f: Folders, ago: number) {
+  const file = slackWith(f, "D_SAMK", "U_SAMK", "Reminder: I need the December on-call schedule before Friday's planning meeting.", ago);
+  return { file, id: `slack:D_SAMK:${loadSlack(file).channels.D_SAMK.messages.at(-1)!.ts}` };
+}
+const SAM_ITEM = "Sam Kumar waiting on the December on-call schedule before Friday's planning meeting";
 const SLACK_DOWN = "Couldn't read Slack this time, so this doesn't cover it; the next brief will.";
 const set = (f: Folders, sql: string, ...args: any[]) => exec(f, sql, ...args);
 const H = 3_600_000;
@@ -568,6 +575,80 @@ const tests: [string, () => Promise<void>][] = [
       assert.ok(results.some((b: any) => b.is_error && /not_in_channel/.test(JSON.stringify(b.content))), "the run hit not_in_channel");
       for (const r of rows(f, "SELECT reply FROM outbox")) assert.doesNotMatch(r.reply, /Couldn't read/);
       assert.ok(bookmark(f, "slack") >= t0, "Slack's bookmark moved");
+      s.kill();
+    },
+  ],
+  [
+    "ledger: a brief records what it reported; the next day an item still open reads as still waiting, day 2",
+    async () => {
+      const f = folders([brief()]);
+      (await start(f)).kill();
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?), ('gmail', ?, ?)", Date.now() - 30 * H, 0, Date.now() - 30 * H, 0);
+      const sam = samAsks(f, 25 * H);
+      let s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: sam.file });
+      dueNow(f);
+      const first = await s.next("commit");
+      s.kill();
+      const rec = ledger(f).find((r) => r.stable_id === sam.id);
+      assert.ok(rec, `Sam's item recorded as ${sam.id}: ${JSON.stringify(ledger(f))}`);
+      assert.equal(rec.status, "open");
+      // A day passes: move the brief's records back 24 hours. Ravi writes this morning.
+      set(f, "UPDATE ledger SET first_reported = first_reported - ?, last_reported = last_reported - ?", 24 * H, 24 * H);
+      set(f, "UPDATE bookmarks SET since = since - ?", 24 * H);
+      const firstAt = ledger(f).find((r) => r.stable_id === sam.id).first_reported;
+      const file = slackWith(f, "D_RAVI", "U_RAVI", "Morning! Could you review my RFC on idempotency keys before Thursday's design review?", 2 * H);
+      s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: file });
+      const t0 = Date.now();
+      dueNow(f);
+      const { reply } = await s.next("commit");
+      assert.match(reply, /RFC|idempotency/i, `new: Ravi: ${reply}`);
+      assert.match(reply, /Sam Kumar|on-?call/i, `Sam still waiting: ${reply}`);
+      assert.match(reply, /day ?2\b|2(nd)? days?\b|second day|since yesterday/i, `day count: ${reply}`);
+      const after = ledger(f).find((r) => r.stable_id === sam.id);
+      assert.equal(after.status, "open");
+      assert.equal(after.first_reported, firstAt, "first_reported kept");
+      assert.ok(after.last_reported >= t0, "last_reported moved");
+      console.log(`  day 1: ${first.reply.replace(/\n/g, " ").slice(0, 200)}…\n  day 2: ${reply.replace(/\n/g, " ")}`);
+      s.kill();
+    },
+  ],
+  [
+    "ledger: an item answered since is left out of the brief and becomes resolved",
+    async () => {
+      const f = folders([brief()]);
+      (await start(f)).kill();
+      const sam = samAsks(f, 25 * H);
+      slackWith(f, "D_SAMK", "U_BHANU", "Here's the December on-call schedule: https://docs.example/oncall-december. Shout if anything clashes.", 3 * H);
+      const file = slackWith(f, "D_RAVI", "U_RAVI", "Morning! Could you review my RFC on idempotency keys before Thursday's design review?", 2 * H);
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?), ('gmail', ?, ?)", Date.now() - 20 * H, 0, Date.now() - 20 * H, 0);
+      set(f, "INSERT INTO ledger VALUES ('slack', ?, ?, 'open', ?, ?)", sam.id, SAM_ITEM, Date.now() - 24 * H, Date.now() - 24 * H);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: file });
+      dueNow(f);
+      const { reply } = await s.next("commit");
+      assert.match(reply, /RFC|idempotency/i, `new: Ravi: ${reply}`);
+      // Mentioning that it closed is fine; reporting it as still waiting is not.
+      for (const line of reply.split(/(?<=[.!?])\s+|\n/).filter((l) => /Sam Kumar|on-?call/i.test(l)))
+        assert.doesNotMatch(line, /waiting|still open|needs (it|the|you)|day \d/i, `Sam's item not reported as waiting: ${reply}`);
+      assert.equal(ledger(f).find((r) => r.stable_id === sam.id).status, "resolved");
+      console.log(`  brief: ${reply.replace(/\n/g, " ")}`);
+      s.kill();
+    },
+  ],
+  [
+    "ledger: a quiet run resolves an answered item and stays silent",
+    async () => {
+      const f = folders([brief()]);
+      (await start(f)).kill();
+      const sam = samAsks(f, 25 * H);
+      const file = slackWith(f, "D_SAMK", "U_BHANU", "Here's the December on-call schedule: https://docs.example/oncall-december. Shout if anything clashes.", 3 * H);
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?), ('gmail', ?, ?)", Date.now() - 20 * H, 0, Date.now() - 20 * H, 0);
+      set(f, "INSERT INTO ledger VALUES ('slack', ?, ?, 'open', ?, ?)", sam.id, SAM_ITEM, Date.now() - 24 * H, Date.now() - 24 * H);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: file });
+      dueNow(f);
+      await until(() => rows(f, "SELECT id FROM events WHERE status = 'done'").length === 1);
+      await sleep(500);
+      assert.deepEqual(rows(f, "SELECT reply FROM outbox").map((r) => r.reply), [], "silent");
+      assert.equal(ledger(f).find((r) => r.stable_id === sam.id).status, "resolved");
       s.kill();
     },
   ],

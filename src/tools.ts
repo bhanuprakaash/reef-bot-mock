@@ -425,20 +425,38 @@ export function timersBlock(db: DatabaseSync, tz: string) {
     : "";
 }
 
-// Only in a timer run: the one way it reaches the owner. Collected here and delivered when the run
-// commits, like a chat reply, so a failed or retried run never half-delivers.
-export function notifyServer(owner: string, notes: string[]) {
+// Only in a timer run: the one way it reaches the owner, and its record of what it reported. Collected
+// here and written when the run commits, like a chat reply, so a failed or retried run never half-delivers.
+export type Staged = { notes: string[]; items: { id: string; summary: string; status: "open" | "resolved" }[]; resolved: string[] };
+const itemId = z.string().regex(/^(slack|gmail):.+/).describe("the item's `id` from the tool result or <ledger>, e.g. slack:C_ENG:2026-11-25T11:05 or gmail:t_lena");
+
+export function notifyServer(owner: string, staged: Staged) {
   return createSdkMcpServer({
     name: "owner",
     alwaysLoad: true,
     tools: [
       tool(
         "notify_owner",
-        `Tell ${owner} something from a routine or follow-up run: the brief itself, or what changed. The whole message goes here; nothing else from this run reaches them. A source you couldn't read (a timeout, an error) is reported for you in a line after it, so leave it out; if that's all there is to say, don't call this.`,
-        { text: z.string() },
-        async ({ text: body }) => {
-          notes.push(body.trim());
+        `Tell ${owner} something from a routine or follow-up run: the brief itself, or what changed. The whole message goes here; nothing else from this run reaches them. An item in <ledger> that is still open is told as still open with the day <ledger> gives it ("still waiting, day N"); one done or answered since is left out. A source you couldn't read (a timeout, an error) is reported for you in a line after it, so leave it out; if that's all there is to say, don't call this.`,
+        {
+          text: z.string(),
+          items: z
+            .array(z.object({ id: itemId, summary: z.string().describe("one line: who, what, by when"), status: z.enum(["open", "resolved"]) }))
+            .describe("each thing the text reports, so later runs know what was told and what is still open: open while it still needs the owner or someone is still waiting, resolved once it's done or answered. Empty if the text reports no such thing."),
+        },
+        async ({ text: body, items }) => {
+          staged.notes.push(body.trim());
+          staged.items.push(...items);
           return text(`queued for ${owner}: it reaches them when this run ends.`);
+        },
+      ),
+      tool(
+        "resolve_item",
+        "Mark an open item in <ledger> resolved when you found it's done or answered, so no brief reports it again. Needs no message to the owner.",
+        { id: itemId },
+        async ({ id }) => {
+          staged.resolved.push(id);
+          return text(`${id} is marked resolved when this run ends.`);
         },
       ),
     ],

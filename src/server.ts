@@ -3,9 +3,9 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { interval, loadBot, nextSlot, runTurn, stamp, type Emit } from "./bot.ts";
+import { interval, loadBot, localDate, nextSlot, runTurn, stamp, type Emit } from "./bot.ts";
 import * as cards from "./approvals.ts";
-import { ensureMemory, loadGmail, loadSlack, notifyServer, postMessage, timersBlock, timersServer } from "./tools.ts";
+import { ensureMemory, loadGmail, loadSlack, notifyServer, postMessage, timersBlock, timersServer, type Staged } from "./tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
 const dataDir = process.env.DATA ?? path.join(root, "data");
@@ -77,6 +77,11 @@ const gmail = realSlack ? undefined : loadGmail(process.env.GMAIL_FIXTURE ?? pat
 // Bookmarks: per source, the time a routine reads from. Set by the worker in the run's commit, never by the bot.
 db.exec("CREATE TABLE IF NOT EXISTS bookmarks (source TEXT PRIMARY KEY, since INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
 const sources = gmail ? ["slack", "gmail"] : ["slack"];
+// The ledger: what timer runs reported, per item, and whether it's still open. Written only in a run's commit.
+db.exec(`CREATE TABLE IF NOT EXISTS ledger (
+  source TEXT NOT NULL, stable_id TEXT NOT NULL, summary TEXT NOT NULL, status TEXT NOT NULL,
+  first_reported INTEGER NOT NULL, last_reported INTEGER NOT NULL, PRIMARY KEY (source, stable_id)
+)`);
 let session: { id: string; usd: number } | undefined; // the SDK session and its cost so far
 let current: { runId: string; abort: AbortController } | undefined;
 
@@ -102,6 +107,7 @@ const sentences: Record<string, (i: any) => string> = {
   list_timers: () => "Checking your routines and follow-ups…",
   cancel_followup: () => "Cancelling a follow-up…",
   notify_owner: () => "Writing to you…",
+  resolve_item: () => "Closing an item…",
   list_emails: () => "Checking your email…",
   read_email: () => "Reading an email…",
 };
@@ -151,7 +157,7 @@ async function run(runId: string, rows: Row[]) {
   broadcast({ type: "run_start", run_id: runId, events: rows.map((r) => r.id), ...(label ? { label } : {}) });
   const started = Date.now();
   let reply = "";
-  const notes: string[] = []; // a timer run's notify_owner messages: its only output
+  const staged: Staged = { notes: [], items: [], resolved: [] }; // a timer run's notify_owner messages (its only output) and ledger changes
   let committed: { ids: string[]; text: string; meta: Record<string, unknown> } | undefined;
   const emit: Emit = (e) => {
     if (e.type === "text") {
@@ -185,11 +191,11 @@ async function run(runId: string, rows: Row[]) {
       history,
       prompt,
       pending: cards.pendingBlock(store),
-      extraKnown: timersBlock(db, bot.timezone) + (timer?.kind === "routine" ? bookmarksBlock(started) : ""),
+      extraKnown: timersBlock(db, bot.timezone) + (timer?.kind === "routine" ? bookmarksBlock(started) : "") + (timer ? ledgerBlock(started) : ""),
       emit,
       signal: abort.signal,
       cacheTtl: timer ? "5m" : "1h",
-      extraMcpServers: { timers: timersServer(db, bot.timezone, emit), ...(timer ? { owner: notifyServer(bot.owner, notes) } : {}) },
+      extraMcpServers: { timers: timersServer(db, bot.timezone, emit), ...(timer ? { owner: notifyServer(bot.owner, staged) } : {}) },
       approve: (id, tool, input) => {
         cards.create(store, id, input);
         emit({ type: "approval", id, tool, input });
@@ -207,12 +213,19 @@ async function run(runId: string, rows: Row[]) {
     const unread = [...failed].map((s) => sourceName[s]).join(" and ");
     const failedLine = timer && unread ? `Couldn't read ${unread} this time, so this doesn't cover it${timer.kind === "routine" ? "; the next brief will" : ""}.` : "";
     // A timer run says only what it passed to notify_owner; one that passed nothing is silent: no row.
-    const text: string = timer ? [notes.join("\n\n"), failedLine].filter(Boolean).join("\n\n") : result.result || reply;
+    const text: string = timer ? [staged.notes.join("\n\n"), failedLine].filter(Boolean).join("\n\n") : result.result || reply;
     const target = timer?.target ?? "web";
     transaction(() => {
       if (timer?.kind === "routine")
         for (const source of read)
           if (!failed.has(source)) db.prepare("INSERT OR REPLACE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, started, Date.now());
+      const now = Date.now();
+      for (const i of staged.items)
+        db.prepare(
+          `INSERT INTO ledger (source, stable_id, summary, status, first_reported, last_reported) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (source, stable_id) DO UPDATE SET summary = excluded.summary, status = excluded.status, last_reported = excluded.last_reported`,
+        ).run(i.id.split(":")[0], i.id, i.summary, i.status, now, now);
+      for (const id of staged.resolved) db.prepare("UPDATE ledger SET status = 'resolved' WHERE source = ? AND stable_id = ?").run(id.split(":")[0], id);
       if (text) db.prepare("INSERT INTO outbox (run_id, prompt, reply, meta, created_at, target) VALUES (?, ?, ?, ?, ?, ?)").run(runId, prompt, text, JSON.stringify(meta), Date.now(), target);
       const { changes } = db.prepare("UPDATE events SET status = 'done', updated_at = ? WHERE run_id = ?").run(Date.now(), runId);
       if (changes !== rows.length) throw new Error(`committed ${changes} of ${rows.length} events`);
@@ -241,6 +254,18 @@ function bookmarksBlock(started: number) {
     sources.map((s) => `- ${s}: since ${new Date(since(s)).toISOString().slice(0, 16)}Z (${stamp(since(s), bot.timezone)})`).join("\n") +
     "\n</bookmarks>"
   );
+}
+
+// Open items earlier runs reported, with how long each has been open in the owner's days (day 1: the day
+// it was first reported).
+function ledgerBlock(started: number) {
+  const day = (ms: number) => Date.parse(localDate(ms, bot.timezone)) / 86_400_000;
+  const open = db.prepare("SELECT stable_id, summary, first_reported, last_reported FROM ledger WHERE status = 'open' ORDER BY first_reported").all() as any[];
+  return open.length
+    ? "\n<ledger>\nOpen items earlier runs reported:\n" +
+        open.map((r) => `- today is day ${day(started) - day(r.first_reported) + 1} (first reported ${localDate(r.first_reported, bot.timezone)}, last reported ${localDate(r.last_reported, bot.timezone)}): ${r.stable_id}: ${r.summary}`).join("\n") +
+        "\n</ledger>"
+    : "";
 }
 
 // The sources a run read, and those where a read failed with an error that could work later (timeout,
