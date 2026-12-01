@@ -98,13 +98,6 @@ async function run(runId: string, rows: { id: number; payload: string }[]) {
   const abort = new AbortController();
   current = { runId, abort };
   broadcast({ type: "run_start", run_id: runId, events: rows.map((r) => r.id) });
-  const { lines, ids } = cards.outcomes(store);
-  const texts = rows.map((r) => JSON.parse(r.payload).text).join("\n\n");
-  const prompt = lines ? `${lines}\n\n${texts}` : texts;
-  const prev = session;
-  const history = (db.prepare("SELECT prompt, reply FROM outbox ORDER BY id DESC LIMIT 5").all() as { prompt: string; reply: string }[])
-    .reverse()
-    .map((r) => ({ say: r.prompt, reply: r.reply }));
   const started = Date.now();
   let reply = "";
   const emit: Emit = (e) => {
@@ -113,6 +106,13 @@ async function run(runId: string, rows: { id: number; payload: string }[]) {
     else if (e.type !== "update") broadcast(e);
   };
   try {
+    const { lines, ids } = cards.outcomes(store);
+    const texts = rows.map((r) => JSON.parse(r.payload).text).join("\n\n");
+    const prompt = lines ? `${lines}\n\n${texts}` : texts;
+    const prev = session;
+    const history = (db.prepare("SELECT prompt, reply FROM outbox ORDER BY id DESC LIMIT 5").all() as { prompt: string; reply: string }[])
+      .reverse()
+      .map((r) => ({ say: r.prompt, reply: r.reply }));
     const { sessionId, log, result } = await runTurn({
       bot,
       botDir,
@@ -188,7 +188,7 @@ http
       const { id: event } = db.prepare("SELECT id FROM events WHERE source = 'chat' AND source_id = ?").get(sourceId) as { id: number };
       if (changes) {
         broadcast({ type: "event", event, source_id: sourceId, text, at: now });
-        work();
+        work().catch(console.error);
       }
       return json(res, { event, duplicate: !changes });
     }
@@ -216,5 +216,5 @@ http
   })
   .listen(Number(process.env.PORT ?? 4700), "127.0.0.1", () => {
     console.log(`${bot.name} on http://127.0.0.1:${process.env.PORT ?? 4700}`);
-    work();
+    work().catch(console.error);
   });
