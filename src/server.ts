@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { interval, loadBot, nextSlot, runTurn, stamp, type Emit } from "./bot.ts";
 import * as cards from "./approvals.ts";
-import { ensureMemory, loadSlack, notifyServer, postMessage, timersBlock, timersServer } from "./tools.ts";
+import { ensureMemory, loadGmail, loadSlack, notifyServer, postMessage, timersBlock, timersServer } from "./tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
 const dataDir = process.env.DATA ?? path.join(root, "data");
@@ -73,6 +73,7 @@ cards.recover(store);
 
 const realSlack = process.env.SLACK === "real";
 const slack = realSlack ? null : loadSlack(process.env.SLACK_FIXTURE ?? path.join(root, "fixtures", "slack.json")); // SLACK_FIXTURE: tests change Slack
+const gmail = realSlack ? undefined : loadGmail(process.env.GMAIL_FIXTURE ?? path.join(root, "fixtures", "gmail.json"));
 let session: { id: string; usd: number } | undefined; // the SDK session and its cost so far
 let current: { runId: string; abort: AbortController } | undefined;
 
@@ -98,6 +99,8 @@ const sentences: Record<string, (i: any) => string> = {
   list_timers: () => "Checking your routines and follow-ups…",
   cancel_followup: () => "Cancelling a follow-up…",
   notify_owner: () => "Writing to you…",
+  list_emails: () => "Checking your email…",
+  read_email: () => "Reading an email…",
 };
 const sentence = (name: string, input: unknown) => sentences[name.split(".").pop()!.replace(/^slack_/, "")]?.(input) ?? "Working…";
 
@@ -174,6 +177,7 @@ async function run(runId: string, rows: Row[]) {
       memoryDir,
       memoryMode,
       slack,
+      gmail,
       sessionId: prev?.id,
       history,
       prompt,

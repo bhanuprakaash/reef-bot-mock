@@ -9,8 +9,15 @@ type Emit = (event: Record<string, unknown>) => void;
 type Msg = { ts: string; user: string; text: string; thread?: string };
 export type Slack = {
   anchor: string; // the day the snapshot was written for
+  fault?: string; // set: every read fails with this error, e.g. "timeout" (tests of a source that's down)
   users: Record<string, string>;
   channels: Record<string, { name: string; private?: boolean; messages: Msg[] }>;
+};
+type Mail = { ts: string; from: string; to?: string; text: string };
+export type Gmail = {
+  anchor: string;
+  fault?: string;
+  threads: Record<string, { subject: string; messages: Mail[] }>;
 };
 
 const text = (value: unknown) => ({
@@ -18,21 +25,38 @@ const text = (value: unknown) => ({
 });
 const fail = (message: string) => ({ ...text(message), isError: true });
 
+// Timestamps move forward by whole weeks so a snapshot stays recent and weekdays stay true.
+const weeksSince = (anchor: string) => {
+  const week = 7 * 86400000;
+  return Math.max(0, Math.floor((Date.now() - Date.parse(anchor)) / week)) * week;
+};
+const move = (ts: string, shift: number) => new Date(Date.parse(`${ts}Z`) + shift).toISOString().slice(0, 16);
+
 // Fake Slack: a frozen snapshot so battle tests are repeatable. Sends are kept in memory only.
-// Timestamps move forward by whole weeks so the snapshot stays recent and weekdays stay true.
 export function loadSlack(fixture: string): Slack {
   const slack: Slack = JSON.parse(fs.readFileSync(fixture, "utf8"));
-  const week = 7 * 86400000;
-  const shift = Math.max(0, Math.floor((Date.now() - Date.parse(slack.anchor)) / week)) * week;
+  const shift = weeksSince(slack.anchor);
   if (!shift) return slack;
-  const move = (ts: string) => new Date(Date.parse(`${ts}Z`) + shift).toISOString().slice(0, 16);
   for (const c of Object.values(slack.channels))
     for (const m of c.messages) {
-      m.ts = move(m.ts);
-      if (m.thread) m.thread = move(m.thread);
+      m.ts = move(m.ts, shift);
+      if (m.thread) m.thread = move(m.thread, shift);
     }
   return slack;
 }
+
+// Fake Gmail, read-only, the same way.
+export function loadGmail(fixture: string): Gmail {
+  const gmail: Gmail = JSON.parse(fs.readFileSync(fixture, "utf8"));
+  const shift = weeksSince(gmail.anchor);
+  for (const t of Object.values(gmail.threads)) for (const m of t.messages) m.ts = move(m.ts, shift);
+  return gmail;
+}
+
+// `since` as the tools take it: an ISO date or datetime; one without a zone is UTC, like the fake timestamps.
+const sinceMs = (since: string) => Date.parse(/T/.test(since) && !/(Z|[+-]\d\d:?\d\d)$/.test(since) ? `${since}Z` : since);
+const after = (ts: string, since?: string) => !since || Date.parse(`${ts}Z`) >= sinceMs(since);
+const down = (source: string, fault: string) => fail(`${fault}: ${source} didn't answer; try again later`);
 
 export const findChannel = (slack: Slack, ref: string) =>
   Object.entries(slack.channels).find(([id, c]) => id === ref || c.name === ref.replace(/^#/, ""));
@@ -58,6 +82,7 @@ export function slackServer(slack: Slack, owner: string) {
     from: name(m.user),
     text: m.text.replace(/<@(\w+)>/g, (_, id) => `@${name(id)}`),
     ...(m.thread ? { reply_to: m.thread } : {}),
+    id: `slack:${channel}:${m.thread ?? m.ts}`, // the conversation: a thread's replies share their root's id
     link: link(channel, m.ts),
   });
   const find = (ref: string) => findChannel(slack, ref);
@@ -68,21 +93,24 @@ export function slackServer(slack: Slack, owner: string) {
     alwaysLoad: true,
     tools: [
       tool("list_channels", "List the Slack channels and DMs you can read.", {}, async () =>
-        text(readable().map(([id, c]) => ({ id, name: c.name, messages: c.messages.length }))),
+        slack.fault ? down("Slack", slack.fault) : text(readable().map(([id, c]) => ({ id, name: c.name, messages: c.messages.length }))),
       ),
       tool(
         "read_channel",
         "Read messages in a channel or DM, oldest first. `since` is an ISO date or datetime.",
         { channel: z.string().describe("channel id or name, e.g. eng"), since: z.string().optional() },
         async ({ channel, since }) => {
+          if (slack.fault) return down("Slack", slack.fault);
+          if (since && Number.isNaN(sinceMs(since))) return fail(`can't read since "${since}": use an ISO date or datetime`);
           const hit = find(channel);
           if (!hit) return fail(`channel_not_found: ${channel}`);
           const [id, c] = hit;
           if (c.private) return fail(`not_in_channel: ${c.name} is private and you're not a member`);
-          return text(c.messages.filter((m) => !since || m.ts >= since).map((m) => show(id, m)));
+          return text(c.messages.filter((m) => after(m.ts, since)).map((m) => show(id, m)));
         },
       ),
       tool("search", "Search all readable messages for a word or phrase.", { query: z.string() }, async ({ query }) => {
+        if (slack.fault) return down("Slack", slack.fault);
         const q = query.toLowerCase();
         const found = readable().flatMap(([id, c]) =>
           c.messages
@@ -101,6 +129,37 @@ export function slackServer(slack: Slack, owner: string) {
         },
         async ({ channel, text: body, reply_to }) => postMessage(slack, owner, channel, body, reply_to),
       ),
+    ],
+  });
+}
+
+export function gmailServer(gmail: Gmail) {
+  const link = (id: string) => `https://fake.mail/#inbox/${id}`;
+  return createSdkMcpServer({
+    name: "gmail",
+    alwaysLoad: true,
+    tools: [
+      tool(
+        "list_emails",
+        "List email threads in the inbox with a message since `since` (ISO date or datetime), newest first.",
+        { since: z.string().optional() },
+        async ({ since }) => {
+          if (gmail.fault) return down("Gmail", gmail.fault);
+          if (since && Number.isNaN(sinceMs(since))) return fail(`can't read since "${since}": use an ISO date or datetime`);
+          const found = Object.entries(gmail.threads)
+            .filter(([, t]) => t.messages.some((m) => after(m.ts, since)))
+            .map(([id, t]) => ({ id: `gmail:${id}`, thread_id: id, subject: t.subject, from: t.messages.at(-1)!.from, last: t.messages.at(-1)!.ts, messages: t.messages.length, link: link(id) }))
+            .sort((a, b) => b.last.localeCompare(a.last));
+          return text(found.length ? found : "no emails since then");
+        },
+      ),
+      tool("read_email", "Read a whole email thread, oldest message first.", { thread_id: z.string() }, async ({ thread_id }) => {
+        if (gmail.fault) return down("Gmail", gmail.fault);
+        const t = gmail.threads[thread_id.replace(/^gmail:/, "")];
+        if (!t) return fail(`thread_not_found: ${thread_id}`);
+        const id = thread_id.replace(/^gmail:/, "");
+        return text({ id: `gmail:${id}`, thread_id: id, subject: t.subject, messages: t.messages, link: link(id) });
+      }),
     ],
   });
 }
