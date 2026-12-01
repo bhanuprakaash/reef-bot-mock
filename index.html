@@ -71,6 +71,7 @@
   .approval .row { display: flex; gap: 8px; align-items: center; }
   .pill { height: 32px; border-radius: 999px; padding: 0 16px; font-size: 13.5px; }
   .pill.yes { background: var(--accent); color: var(--accent-ink); }
+  .pill.edit { border: 1px solid var(--outline); }
   .pill.no { border: 1px solid var(--outline); }
   .pill.no:hover { border-color: var(--danger); color: var(--danger); }
 
@@ -147,22 +148,26 @@
   const brief = (input) => Object.values(input ?? {}).map((v) => String(v).slice(0, 40)).join(", ");
   const verb = (name) => ({ read_channel: "Reading", read_thread: "Reading", search: "Searching", list_channels: "Looking at channels", read_memory: "Checking memory", remember: "Remembering", edit_memory: "Remembering", send_message: "Drafting", save_progress: "Saving", drop_progress: "Removing" })[name.split(".").pop().replace(/^slack_/, "")] ?? "Working";
 
+  const outcome = (c) => ({ sent: c.final !== c.text ? "Edited and sent" : "Sent", discarded: "Discarded", stale: "Stale — redraft?", maybe_sent: "May have been sent — check Slack", replaced: "Replaced" })[c.status] ?? "Sending…";
   function approval(e) {
     const card = el("div", "approval");
     const what = el("div", "what", `${botName} wants to ${e.tool.replace(/_/g, " ")} to `);
     what.append(el("code", "", `${e.input.channel}${e.input.reply_to ? " (thread)" : ""}`));
-    const box = el("textarea"); box.value = e.input.text;
-    const row = el("div", "row"), yes = el("button", "pill yes", "Send"), no = el("button", "pill no", "Don't send");
-    row.append(yes, no); card.append(what, box, row);
-    const answer = async (allow) => {
-      yes.disabled = no.disabled = true;
-      await fetch("/approve", { method: "POST", body: JSON.stringify({ id: e.id, allow, input: { ...e.input, text: box.value } }) });
-      row.replaceWith(el("div", "footer", allow ? "Sent with your approval" : "You declined"));
+    const box = el("textarea"); box.value = e.input.text; box.readOnly = true;
+    const row = el("div", "row"), yes = el("button", "pill yes", "Send"), edit = el("button", "pill edit", "Edit"), no = el("button", "pill no", "Discard");
+    row.append(yes, edit, no); card.append(what, box, row);
+    const answer = async (action) => {
+      row.querySelectorAll("button").forEach((b) => (b.disabled = true));
+      const res = await fetch("/approve", { method: "POST", body: JSON.stringify({ id: e.id, action, text: box.value }) });
+      row.replaceWith(el("div", "footer", res.ok ? outcome(await res.json()) : "Card not found"));
       box.readOnly = true;
     };
-    yes.onclick = () => answer(true); no.onclick = () => answer(false);
+    yes.onclick = () => answer(box.value === e.input.text ? "send" : "edit");
+    edit.onclick = () => { box.readOnly = false; box.focus(); edit.hidden = true; };
+    no.onclick = () => answer("discard");
     return card;
   }
+  fetch("/cards").then((r) => r.json()).then((cs) => { if (!cs.length) return; started(); log.prepend(...cs.map((c) => approval({ id: c.id, tool: "send_message", input: { channel: c.channel, reply_to: c.reply_to, text: c.text } }))); });
 
   async function send(text) {
     if (busy || !text.trim()) return;

@@ -1,16 +1,17 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
-import type { PermissionResult } from "@anthropic-ai/claude-agent-sdk";
 import { loadBot, runTurn, type Emit, type Exchange } from "./bot.ts";
-import { ensureMemory, loadSlack } from "./tools.ts";
+import * as cards from "./approvals.ts";
+import { ensureMemory, loadSlack, postMessage } from "./tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
 const botDir = path.join(root, "bots", process.env.BOT ?? "catchup");
 const bot = loadBot(botDir);
 const memoryDir = path.join(botDir, "memory");
 ensureMemory(memoryDir);
+const store = { dir: path.join(root, "data", "approvals"), memoryDir, owner: bot.owner };
+cards.recover(store);
 const memoryMode: string = process.env.MEMORY ?? bot.memoryMode;
 const runsFile = path.join(root, "data", "runs.jsonl");
 fs.mkdirSync(path.dirname(runsFile), { recursive: true });
@@ -18,10 +19,11 @@ fs.mkdirSync(path.dirname(runsFile), { recursive: true });
 const realSlack = process.env.SLACK === "real";
 const slack = realSlack ? null : loadSlack(path.join(root, "fixtures", "slack.json"));
 const sessions = new Map<string, { id: string; usd: number }>(); // thread id -> SDK session, its cost so far
-const approvals = new Map<string, (r: PermissionResult) => void>();
 const histories = new Map<string, Exchange[]>(); // thread id -> its exchanges, for a new session
 
-async function chat(thread: string, prompt: string, emit: Emit, signal: AbortSignal) {
+async function chat(thread: string, text: string, emit: Emit, signal: AbortSignal) {
+  const told = cards.outcomes(store);
+  const prompt = told ? `${told}\n\n${text}` : text;
   const started = Date.now();
   const prev = sessions.get(thread);
   const history = histories.get(thread) ?? [];
@@ -35,18 +37,15 @@ async function chat(thread: string, prompt: string, emit: Emit, signal: AbortSig
     sessionId: prev?.id,
     history,
     prompt,
+    pending: cards.pendingBlock(store),
     emit: (e) => {
       if (e.type === "text") reply += e.text;
       emit(e);
     },
     signal,
-    approve: (tool, input) => {
-      const id = randomUUID();
+    approve: (id, tool, input) => {
+      cards.create(store, id, thread, input);
       emit({ type: "approval", id, tool, input });
-      return new Promise((resolve) => {
-        approvals.set(id, resolve);
-        signal.addEventListener("abort", () => resolve({ behavior: "deny", message: "chat closed" }));
-      });
     },
   });
   // total_cost_usd is the session's running total: subtract only when the session was resumed.
@@ -81,11 +80,15 @@ http
       return;
     }
     if (req.method === "POST" && req.url === "/approve") {
-      const { id, allow, input } = await readBody(req);
-      const resolve = approvals.get(id);
-      approvals.delete(id);
-      resolve?.(allow ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: `${bot.owner} declined.` });
-      res.writeHead(resolve ? 204 : 404).end();
+      const { id, action, text } = await readBody(req);
+      const card = cards.answer(store, id, { send: action !== "discard", text: action === "edit" ? text : undefined }, (c, body) =>
+        postMessage(slack!, bot.owner, c.channel, body, c.reply_to),
+      );
+      res.writeHead(card ? 200 : 404, { "content-type": "application/json" }).end(JSON.stringify(card ?? null));
+      return;
+    }
+    if (req.url === "/cards") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(cards.list(store).filter((c) => c.status === "pending")));
       return;
     }
     if (req.url === "/bot") {

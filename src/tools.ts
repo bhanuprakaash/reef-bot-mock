@@ -35,10 +35,22 @@ export function loadSlack(fixture: string): Slack {
 export const findChannel = (slack: Slack, ref: string) =>
   Object.entries(slack.channels).find(([id, c]) => id === ref || c.name === ref.replace(/^#/, ""));
 
+// Shaped like real Slack links (epoch seconds + 6 digits), not like dates the model might "fix".
+const link = (channel: string, ts: string) => `https://fake.slack/archives/${channel}/p${Date.parse(`${ts}Z`) / 1000}000100`;
+
+// The fake send. Called by the approval card's click, never by the model directly.
+export function postMessage(slack: Slack, owner: string, channel: string, body: string, reply_to?: string) {
+  const hit = findChannel(slack, channel);
+  if (!hit) return fail(`channel_not_found: ${channel}`);
+  const [id, c] = hit;
+  // To the second: two messages in one minute must not share a link.
+  const ts = new Date().toISOString().slice(0, 19);
+  c.messages.push({ ts, user: owner, text: body, ...(reply_to ? { thread: reply_to } : {}) });
+  return text({ ok: true, channel: c.name, ts, sent_text: body, link: link(id, ts) });
+}
+
 export function slackServer(slack: Slack, owner: string) {
   const name = (id: string) => slack.users[id] ?? id;
-  // Shaped like real Slack links (epoch seconds + 6 digits), not like dates the model might "fix".
-  const link = (channel: string, ts: string) => `https://fake.slack/archives/${channel}/p${Date.parse(`${ts}Z`) / 1000}000100`;
   const show = (channel: string, m: Msg) => ({
     ts: m.ts,
     from: name(m.user),
@@ -79,21 +91,13 @@ export function slackServer(slack: Slack, owner: string) {
       }),
       tool(
         "send_message",
-        "Post a message as the owner. Needs the owner's approval.",
+        "Propose a message to post as the owner. This shows the owner an approval card and returns \"not sent yet\": the message goes out when they click Send, after your turn. Don't retry, and don't say it was sent.",
         {
           channel: z.string(),
           text: z.string(),
           reply_to: z.string().optional().describe("ts of the message to reply to in a thread"),
         },
-        async ({ channel, text: body, reply_to }) => {
-          const hit = find(channel);
-          if (!hit) return fail(`channel_not_found: ${channel}`);
-          const [id, c] = hit;
-          // To the second: two messages in one minute must not share a link.
-          const ts = new Date().toISOString().slice(0, 19);
-          c.messages.push({ ts, user: owner, text: body, ...(reply_to ? { thread: reply_to } : {}) });
-          return text({ ok: true, channel: c.name, ts, sent_text: body, link: link(id, ts) });
-        },
+        async ({ channel, text: body, reply_to }) => postMessage(slack, owner, channel, body, reply_to),
       ),
     ],
   });
@@ -154,7 +158,7 @@ export function memoryServer(dir: string, mode: string, emit: Emit, touched: Set
 // run's start stays the same size however much is waiting. They live outside the chat because a
 // chat's session ends (see bot.ts); unfinished work has to outlast it.
 const progressDir = (dir: string) => path.join(dir, "progress");
-const progressFile = (dir: string, id: string) => path.join(progressDir(dir), `${path.basename(id, ".md")}.md`);
+export const progressFile = (dir: string, id: string) => path.join(progressDir(dir), `${path.basename(id, ".md")}.md`);
 const progressIds = (dir: string) =>
   fs.existsSync(progressDir(dir)) ? fs.readdirSync(progressDir(dir)).filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3)).sort() : [];
 const readProgress = (dir: string, id: string) => {
@@ -212,13 +216,18 @@ export function progressServer(dir: string, emit: Emit, touched: Set<string>) {
 // A draft is done once its text has gone out: the send removes it, so the bot has nothing to remember.
 // Matched on the text the bot proposed, so a draft the owner edited on the card goes too, and so does
 // one the bot sent with a greeting added: the draft's text sits inside what went out.
-export function dropSentDraft(dir: string, proposed: string) {
+export const matchingDrafts = (dir: string, proposed: string) => {
   const norm = (a: string) => a.replace(/\s+/g, " ").trim();
-  const sent = norm(proposed);
+  return progressIds(dir).filter((id) => {
+    const draft = norm(readProgress(dir, id).text);
+    return draft && norm(proposed).includes(draft);
+  });
+};
+
+export function dropSentDraft(dir: string, proposed: string) {
   const removed: { file: string; about: string }[] = [];
-  for (const id of progressIds(dir)) {
-    const { about, text: draft } = readProgress(dir, id);
-    if (!norm(draft) || !sent.includes(norm(draft))) continue;
+  for (const id of matchingDrafts(dir, proposed)) {
+    const { about } = readProgress(dir, id);
     fs.rmSync(progressFile(dir, id));
     removed.push({ file: `progress/${id}.md`, about });
   }
