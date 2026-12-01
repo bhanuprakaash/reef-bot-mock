@@ -74,7 +74,7 @@ session lasts only for a burst of it.
   | No record of the session (server restarted) | new session | |
   | Otherwise | resume | a reply continues earlier work, and reads it from cache |
 
-  Later, not built: a routine or a finished job always starts a new session and posts into the chat.
+  A routine or a follow-up always starts a new session (group 4, below); a finished job will too.
 - **A new session gets** `me.md`, an index of the other memory files and of `progress/`, and the
   last 5 exchanges as plain text (see "What a run loads" below). Older chat is
   gone, by design: the always-on post, Claude Tag and OpenClaw all roll a session over and accept
@@ -105,8 +105,8 @@ session lasts only for a burst of it.
 - **Cost:** a new session per message (`SESSION=recent`) is ~1.2× on 2–3 message chats and ~1.9×
   on 10-message chats. Most of that is cache writes at 40× the read price that no later run reads.
   Rolling over only after an hour idle avoids it: by then the cache is gone either way.
-- **Not measured:** real Slack-sized results against the 40k limit, a chat that crosses midnight
-  (the system prompt carries the date), `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` for runs nobody resumes.
+- **Not measured:** real Slack-sized results against the 40k limit. (A chat that crosses midnight
+  and the 5-minute cache for runs nobody resumes: group 4, below.)
 - **Approvals are events: the click sends, not the run** (2026-12-01, group 2; replaces a card
   that held the run open in `canUseTool` and lived only in memory). `send_message` shows a card and
   returns "not sent yet"; the run ends. The card is a record in `data/approvals/<tool_use_id>.json`
@@ -151,8 +151,9 @@ session lasts only for a burst of it.
     the next run takes everything waiting together (items 8, 9: queue); its prompt is the
     `[Update: …]` lines, then the messages joined by a blank line. So item 8 changes meaning:
     three messages sent while idle make two runs (the first alone, then two and three together),
-    not one. Revisit the wait when timers or jobs (group 4) can add several events at once. Not
-    built: folding a message into the live run, or interrupting it.
+    not one. Timers (group 4) don't change this: a timer runs alone, so several due at once make
+    one run each, and chat messages still batch only with each other. Not built: folding a message
+    into the live run, or interrupting it.
   - **A run that ends without a clean result:** Stop (a button that ends the current run) and an
     error inside the run (rate limit, a thrown `runTurn`) mark its events failed and show it; they
     are not retried, so a stopped message never runs again by itself. A result the SDK marks
@@ -186,6 +187,65 @@ session lasts only for a burst of it.
     [testing.md](testing.md).
   - **Not in group 3:** timers (group 4), cards moved into SQLite, keeping session records across a
     restart (a retried run starts a new session).
+- **Timers: routines and follow-ups are events too** (2026-12-01, group 4, issue #6 items 12–16,
+  29, 30, 43; the owner's settled plan). Scheduler and table in `src/server.ts`, the bot's tools in
+  `src/tools.ts`, the owner's clock in `src/bot.ts`.
+  - **Store (item 12):** `timers` in `data/bot.db`: `id`, `kind` (`routine`, the owner's, or
+    `followup`, the bot's), `name`, `prompt` (the run's instruction), `schedule` (`daily HH:MM`,
+    `weekdays HH:MM`, `every Nm`; none for a one-shot), `target`, `next_run_at` (UTC ms, worked out
+    in the owner's zone), `enabled`, `created_at`, `last_run_at`.
+  - **Routines live in `bot.json`** (`timezone`, `routines: [{ name, schedule, prompt, target }]`;
+    the catch-up bot has `morning-brief`, `daily 08:30`) and are upserted on start as
+    `routine:<name>`. One taken out of `bot.json` is disabled.
+  - **The scheduler** ticks on start and every 10 s (`TIMER_POLL_MS`). In one transaction a due
+    timer becomes an event (source `timer`, source id `<timer id>:<slot>`, payload `{ timer_id,
+    kind, name, prompt, target, scheduled_at, fired_at }`) and moves on: a routine to its next slot
+    after now, a follow-up to `enabled = 0`.
+  - **Mac asleep (item 13):** no launchd or pmset; timers fire when the Mac wakes or the server
+    starts. No backfill: a routine missed for three days fires once. Fired more than 5 minutes
+    after its slot (`TIMER_GRACE_MIN`), the run's message starts `[Scheduled for …; running late
+    at … (Mac was asleep/offline). Mention briefly that this is late.]`. **Stale cap:** a recurring
+    routine more than half its interval late (12 hours for a daily brief) is skipped to its next
+    slot; a follow-up always catches up. Lateness is measured from the latest missed slot, not the
+    first: three days asleep and woken at 10:00, today's 08:30 brief still runs (late), and only a
+    wake after 20:30 skips it.
+  - **The worker (isolation):** pending chat messages go first, all together, in the chat's
+    session. Otherwise it takes one timer event, oldest first, into a fresh session that never
+    replaces the chat's: the next chat message resumes the chat's own.
+  - **Quiet runs (item 14):** a timer run gets `notify_owner({ text })`, and its message says to
+    call it only when there's something worth telling the owner. Its own text isn't streamed or
+    posted. Called: the text goes to `outbox` with the timer's target, in the transaction that marks
+    the event done. Not called: the event is done, `runs.jsonl` has the run, and there is no
+    `outbox` row and no message (the page only gets `run_end` to clear its status line). This also
+    answers group 5's item 23: a brief passed as a tool argument can't stay hidden in thinking.
+    `<recent_chat>` reads `outbox`, so the chat knows what a routine already reported.
+  - **Follow-ups (item 14):** `schedule_followup({ name, at, prompt })` (`at` as `YYYY-MM-DD HH:MM`
+    in the owner's zone, or ISO), `list_timers()` (routines read-only), `cancel_followup({ id })`
+    (follow-ups only). `<known>` gets a `<timers>` block of active follow-ups after `<cards>`, so
+    the bot doesn't set one twice without a tool call.
+  - **Time zone and midnight (items 15, 29):** `{today}` is gone from `core.md`, so the cached system
+    prompt never changes at midnight. The owner's zone is `bot.json` `timezone` (default this
+    machine's; `BOT_TZ` overrides). A new session's first message starts with `[Now: Tue, Dec 1,
+    2026, 20:30 GMT+5:30 (Asia/Kolkata)]`. `seen` keeps each session's local date, and a message on
+    a new local date starts a new session even under 60 minutes idle, so a chat never carries
+    yesterday's `[Now: …]`. `remember` dates its line in the owner's zone (it used the UTC date).
+  - **Local only (item 16).** Routines run on the Mac and catch up on wake. Why: it reuses the
+    Claude subscription login and the Slack plugin's sign-in at no hosting cost, and keeps
+    `bot.db`, memory and (group 7) local repos on one machine, without an API key, our own Slack app
+    or a remote vault. Accepted: briefs arrive shortly after the Mac wakes; follow-ups pause while
+    it sleeps. Revisit when the wake delay bothers the owner, briefs are needed on the phone while
+    the Mac stays closed, or we ship bare mode with an API key and our own Slack app.
+  - **Routing (item 30):** `outbox.target` (`web` default) and `events.surface`, `surface` on
+    cards. `deliver()`: `web` → SSE `commit`; `slack_dm` → a stub (`data/slack_dm.jsonl`, not in the
+    web chat) until Slack writes exist (group 9). `/approve` broadcasts `card_updated`, so every open
+    tab shows how a card ended wherever it was answered.
+  - **5-minute cache for timer runs (item 43):** `cacheTtl: "5m"` on the turn sets
+    `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` and `CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL=5m`. Captured: chat
+    requests carry `{"type":"ephemeral","ttl":"1h"}`, timer requests `{"type":"ephemeral"}` (the
+    API's 5-minute default; no `ttl` field is sent).
+  - **Not built:** per-source bookmarks, failed-read briefs, stale-item re-checks, the reporting
+    ledger, the double-send guard, the quiet-day policy, the silent memory pass and a second fake
+    source (group 5). A retried timer run can set a follow-up twice (the group 3 retry gap).
 
 Cost notes: `total_cost_usd` is the chat's running total, so a reply's cost is the difference.
 Caching across runs: the SDK caches tools and the system prompt for 1 hour, so a new session within
@@ -265,7 +325,8 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
 ## Open
 
 - If a user's persona says "just send it, don't ask", does the persona or the core win?
-- Routines: how the bot behaves when nobody is there to answer an approval card.
+- Routines: how the bot behaves when nobody is there to answer an approval card. Today the card
+  waits on disk like any other (group 2); untested from a routine.
 - Hidden answer: the bot works the answer out in its thinking, saves to memory, and its final
   message only reports the save; it takes the thinking for a message the owner saw. Two changes
   cut it from 22% to 2% of turns that save ([testing.md](testing.md)): a reminder in the memory

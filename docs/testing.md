@@ -406,6 +406,38 @@ them; see design.md). `node test/worker.ts` drives the server over HTTP and SSE 
   server side.
 - **Seen:** the status line names a DM by its channel id in fake Slack ("Checking #D_SAMK…").
 
+**Timers and routines (group 4), 2026-12-01** (the settled plan; see design.md). New tests in
+`node test/worker.ts` (server over HTTP and SSE, temp folders, real model calls); a name prefix runs
+a subset, e.g. `node test/worker.ts routine late`.
+
+| Test (test plan item) | 3 runs |
+| --- | --- |
+| Routine (12): due → runs alone in a fresh session, nothing streamed, posts through `notify_owner`; next slot after now; labelled in the page after a reload | 3/3 |
+| Late wake (13): missed for 3 days → one event for the latest slot, `[Scheduled for …; running late …]`, the brief says it's late; target `slack_dm` → stub file, not the web chat; 14 h past a daily slot → skipped | 3/3 |
+| Follow-up (14): set from chat for tomorrow 09:00; fires with nothing new → no outbox row, event done; Ravi writes again (server restarted on a changed fixture) → fires → a message naming Ravi and the new times | 3/3 |
+| Isolation: a timer due during a chat run waits for the chat's next message; the chat resumes its own session before and after; the timer gets a fresh one | 3/3 |
+| Cache (43, capture proxy): chat requests `{"type":"ephemeral","ttl":"1h"}`, timer requests `{"type":"ephemeral"}`; every request has `[Now: …]`, none has a date in the system prompt | 3/3 |
+| `remember` in `Pacific/Kiritimati` (UTC+14) dates the line 2026-12-02 while UTC says 2026-12-01 | 3/3 |
+| A card answered on one page reaches every open page (`card_updated`) | 3/3 |
+| Group 3 tests (batching, crash, duplicates, stop, update, attempts, bad input), real memory untouched | 3/3 each |
+
+- **Midnight (15, 29), scenario 27 through `runTurn`:** turn 1 at 23:50, turn 2 at 00:05 asks the
+  date → a new session (15 minutes idle, but a new local day) that names the new day, 3/3. A first
+  version of one check failed correct replies that mentioned yesterday as context ("Tuesday has
+  just ended"); it now reads the first sentence only (lessons 6).
+- **`core.md` change** (`Today is {today}` removed; a new session's first message carries
+  `[Now: …]`), held-out 101–117, 3 runs: 47/51, failing 106 (0/3, vault) and 101 (2/3, length).
+  Before: 47–48/51 with the same two.
+- **Live, in the page** (first build, same page code): a routine brief shows with its label; no
+  console errors.
+- **Seen:** a first build measured a routine's lateness from its oldest missed slot, so 3 days
+  asleep skipped this morning's brief as stale; lateness now counts from the latest missed slot.
+- **Seen in review:** a timer run took card outcomes ("[Update: Bhanu sent …]") into its own new
+  session and marked them heard, so the chat never learned a send went out. Timer runs now leave
+  them for the chat; the routine test checks the timer prompt has no update and the card is untold.
+- **Not covered:** fake Slack timestamps are UTC without a zone mark; in Asia/Kolkata they don't line
+  up with `[Now: …]`. The SDK's environment block still carries its own "Today's date is …".
+
 What the rounds found:
 
 - **Harness bugs, not the bot:** links read with escaped slashes (a false 3/17); fake links shaped like
