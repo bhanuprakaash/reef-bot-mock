@@ -161,7 +161,9 @@ async function run(runId: string, rows: { id: number; payload: string }[]) {
 
 function snapshot() {
   const events = db.prepare("SELECT payload, status, error, created_at FROM events ORDER BY id DESC LIMIT 40").all() as any[];
-  const replies = db.prepare("SELECT reply, meta, created_at FROM outbox ORDER BY id DESC LIMIT 40").all() as any[];
+  const replies = db
+    .prepare("SELECT reply, meta, COALESCE((SELECT MAX(created_at) FROM events WHERE run_id = outbox.run_id), created_at) AS created_at FROM outbox ORDER BY id DESC LIMIT 40")
+    .all() as any[];
   const messages = [
     ...events.map((e) => ({ who: "you", text: JSON.parse(e.payload).text, status: e.status, error: e.error, at: e.created_at })),
     ...replies.map((r) => ({ who: "bot", reply: r.reply, meta: JSON.parse(r.meta), at: r.created_at })),
