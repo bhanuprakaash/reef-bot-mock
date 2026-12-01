@@ -50,9 +50,11 @@ type Folders = ReturnType<typeof folders>;
 // Detached, so the whole process group (the claude child too) can be killed at once.
 async function start(f: Folders) {
   const port = await freePort();
+  const env = { ...process.env };
+  for (const k of ["SLACK", "FRESH", "MEMORY", "DATA", "BOT_DIR", "PORT"]) delete env[k];
   const child = spawn("node", [path.join(root, "src", "server.ts")], {
     detached: true,
-    env: { ...process.env, PORT: String(port), DATA: f.data, BOT_DIR: f.bot },
+    env: { ...env, PORT: String(port), DATA: f.data, BOT_DIR: f.bot },
     stdio: ["ignore", "ignore", "inherit"],
   });
   servers.add(child);
@@ -88,7 +90,7 @@ async function start(f: Folders) {
     } catch {}
     servers.delete(child);
   };
-  return { post, msgs, next, kill, child };
+  return { url, post, msgs, next, kill, child };
 }
 
 // Reads bot.db straight from disk.
@@ -174,9 +176,13 @@ const tests: [string, () => Promise<void>][] = [
       const f = folders();
       let s = await start(f);
       await s.post("/chat", { id: "x", text: "What did I promise Priya?" });
-      await s.next("run_start");
-      await s.post("/stop");
-      await s.next("failed", 1, 30_000);
+      const { run_id } = await s.next("run_start");
+      await s.next("status");
+      assert.equal((await s.post("/stop", { run_id })).stopped, true);
+      await s.next("failed", 1, 5000);
+      await sleep(1500);
+      const after = s.msgs.slice(s.msgs.findIndex((m) => m.type === "failed") + 1);
+      assert.deepEqual(after.filter((m) => ["text", "status", "commit"].includes(m.type)), []);
       assert.equal(status(f)[0].status, "failed");
       assert.equal(rows(f, "SELECT id FROM outbox").length, 0);
       s.kill();
@@ -185,6 +191,54 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(status(f)[0].status, "failed");
       assert.equal(s.msgs.filter((m) => m.type === "run_start").length, 0);
       assert.equal(rows(f, "SELECT id FROM outbox").length, 0);
+      s.kill();
+    },
+  ],
+  [
+    "update: an approval outcome survives a crash and is told once",
+    async () => {
+      const f = folders();
+      fs.mkdirSync(path.join(f.data, "approvals"), { recursive: true });
+      const cardFile = path.join(f.data, "approvals", "c1.json");
+      const card = () => JSON.parse(fs.readFileSync(cardFile, "utf8"));
+      fs.writeFileSync(cardFile, JSON.stringify({ id: "c1", at: new Date().toISOString(), channel: "#eng", text: "x", status: "discarded", told: false }));
+      let s = await start(f);
+      await s.post("/chat", { id: "u", text: "What did I promise Priya?" });
+      await s.next("text");
+      s.kill();
+      assert.equal(card().told, false);
+      s = await start(f);
+      await s.next("commit");
+      assert.match(rows(f, "SELECT prompt FROM outbox")[0].prompt, /\[Update:/);
+      assert.equal(card().told, true);
+      s.kill();
+    },
+  ],
+  [
+    "attempts: an event left running a 3rd time fails without a model call",
+    async () => {
+      const f = folders();
+      let s = await start(f);
+      s.kill();
+      const db = new DatabaseSync(path.join(f.data, "bot.db"));
+      db.prepare("INSERT INTO events (source, source_id, payload, status, run_id, attempts, created_at, updated_at) VALUES ('chat', 'g', ?, 'running', 'old', 3, 1, 1)").run(JSON.stringify({ text: "x" }));
+      db.close();
+      s = await start(f);
+      await sleep(2000);
+      assert.equal(status(f)[0].status, "failed");
+      assert.match(rows(f, "SELECT error FROM events")[0].error, /3 attempts/);
+      assert.equal(s.msgs.filter((m) => m.type === "run_start").length, 0);
+      s.kill();
+    },
+  ],
+  [
+    "bad input: a /chat body without text, or not JSON, is a 400 and stores nothing",
+    async () => {
+      const f = folders();
+      const s = await start(f);
+      for (const body of ["{}", "{nope"]) assert.equal((await fetch(s.url("/chat"), { method: "POST", body })).status, 400);
+      assert.equal((await fetch(s.url("/bot"))).status, 200);
+      assert.equal(rows(f, "SELECT id FROM events").length, 0);
       s.kill();
     },
   ],
