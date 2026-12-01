@@ -238,6 +238,13 @@ export function ensureMemory(dir: string) {
   fs.mkdirSync(dir, { recursive: true });
   for (const [file, body] of Object.entries(starter))
     if (!fs.existsSync(path.join(dir, file))) fs.writeFileSync(path.join(dir, file), body);
+  // Drafts saved before progress/ existed: one item each, so none is lost.
+  const old = path.join(dir, "drafts.json");
+  if (!fs.existsSync(old)) return;
+  fs.mkdirSync(progressDir(dir), { recursive: true });
+  for (const [id, d] of Object.entries<{ to: string; text: string }>(JSON.parse(fs.readFileSync(old, "utf8"))))
+    fs.writeFileSync(progressFile(dir, id), `# Draft for ${d.to}\n${d.text.trim()}\n`);
+  fs.renameSync(old, `${old}.migrated`);
 }
 
 // Archive files are never pushed: they only grow, and are read on demand.

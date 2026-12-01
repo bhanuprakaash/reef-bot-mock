@@ -93,7 +93,8 @@ session lasts only for a burst of it.
   its item first, and every draft-and-send scenario passed (testing.md, 2026-12-01). The rule
   lives in the tools' descriptions, not `core.md`, because tool how-to belongs with the tool.
   A successful send removes its draft (matched on the proposed text); the bot drops only what the
-  owner no longer wants. Before: `drafts.json`, loaded in full every run (22, 115: 0 of 3 without
+  owner no longer wants. A bot's old `drafts.json` becomes one item per draft on start
+  (renamed `drafts.json.migrated`). Before: `drafts.json`, loaded in full every run (22, 115: 0 of 3 without
   any store; 12 of 12 with it).
 - **A card is only shown for a send that can go.** The channel is checked before the approval
   card, so the owner never approves a send that then fails.
@@ -135,10 +136,12 @@ them.
   `MEMORY=hybrid` in `bot.json`; `push` and `pull` stay as settings to compare. Why: these bots run
   daily, so memory only grows, and what loads every run is paid every run. Push was kept
   (2026-11-30) because both passed the same on a tiny seeded memory; on grown memory (scenarios
-  24, 25: 4 and 26 weeks of use) a day's first message stays at 5–8k tokens with hybrid at
-  either age, where push goes from 7–9k to 15–16k; hybrid costs 17% less per chat at 4 weeks and
-  36% less at 26, with the same passes ([testing.md](testing.md)). The cost is reads: about one `read_memory` per message that needs
-  a fact. Memory sits after the system prompt, in the first message, because the SDK caches the
+  24, 25: 4 and 26 weeks of use) what loads at a session's start stays flat with hybrid: a
+  day's first message that needs no file ran 5–8k tokens at either age, where push went from
+  7–9k to 15–16k. A message that needs a big file pays for it either way (day 1 of 25 read
+  `people.md`: 12.6k hybrid, 13.5k push); the saving is on messages that don't. Hybrid cost 17%
+  less per chat at 4 weeks and 36% less at 26, with the same passes ([testing.md](testing.md)).
+  The cost is reads: about one `read_memory` per message that needs a fact. Memory sits after the system prompt, in the first message, because the SDK caches the
   system prompt as one block (a change there re-billed core and persona, ~2k tokens).
 - **"What I already reported" is the last 5 exchanges, not a file.** The post offers both; the
   recent chat already rides in every new session and is bounded. Revisit with routines: a brief
@@ -147,7 +150,8 @@ them.
   weeks one read of `done.md` (~390 lines) took a message to 22k tokens, people.md (~210 lines)
   to 12k. The post's next step is several small files as notes grow (one per person, per month of
   archive) with the index pointing at them, not going back to push. Trigger: any memory file over
-  ~5k tokens.
+  ~5k tokens. At the test's growth rates (`done.md` ~15 lines a week, `people.md` ~8) `done.md`
+  crosses it at about two months and `people.md` at about six.
 - Later: `me.md` and `people.md` shared across bots; a "tidy memory" run (archive, flag stale loops,
   merge duplicates); scheduled routines.
 

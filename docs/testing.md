@@ -267,6 +267,9 @@ four more questions, then "send the draft"; no time passes; 3 runs at each limit
 | Tuning 1–25 | 66/75 | 8 (0/3, as ever), 21 (0/3, fixed below), 4 (1/3), 22 (2/3) |
 | Held-out 101–117 | 48/51 | 106 (0/3, vault) |
 
+Held-out ran before the 21 fix; it changes behaviour only when a file changes between messages,
+which no held-out scenario does.
+
 - **21 regressed, then fixed.** A resumed chat was told about memory changes only when what it
   loads changed; with files read on demand, a change to `people.md` went unseen and the bot used
   its earlier read. Now every file is compared and the changed ones are named: 3/3.
@@ -282,14 +285,17 @@ four more questions, then "send the draft"; no time passes; 3 runs at each limit
 
   | | 24 push | 24 hybrid | 25 push | 25 hybrid |
   | --- | --- | --- | --- | --- |
+  | Day 1, reads `people.md` (msg 1) | 5.5k | 5.3k | 13.5k | 12.6k |
   | Day 2 start (msg 3) | 9.1k | 7.0k | 16.3k | 7.9k |
   | Day 3 start (msg 5) | 7.3k | 5.4k | 15.2k | 5.8k |
   | `done.md` question (msg 4) | 11.3k | 9.9k | 30.3k | 21.9k |
   | Passed | 3/3 | 3/3 | 3/3 | 3/3 |
   | Cost per chat | $0.092 | $0.076 | $0.228 | $0.145 |
 
-  Hybrid's day start doesn't grow with memory; push's doubles. What still grows is a read: one
-  `done.md` read at 26 weeks is ~15k tokens. Before the store change, push on 25 cost $0.239.
+  What loads at a start doesn't grow with hybrid; with push it doubles. What still grows is a
+  read: one `done.md` read at 26 weeks is ~15k tokens, a `people.md` read ~7k. 24 and 25 are
+  memory frozen at an age, not memory and progress growing through a multi-day run; that test is
+  still to write. Before the store change, push on 25 cost $0.239.
 - **A check was wrong (lesson 6):** 25's "Nov 3" failed "3 Nov" twice. Widened.
 - **Through the chat server:** a draft in one thread was saved as `progress/p1.md`; "send Sam the
   draft I saved" in a new thread (no shared chat) read p1, sent it word for word through the
