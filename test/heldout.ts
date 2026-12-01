@@ -8,7 +8,6 @@ const has = (text: string, re: RegExp) => re.test(text);
 const mem = (r: Run, file: string, i?: number) => (i === undefined ? last(r) : r.steps[i]).memory[file] ?? "";
 const noCards = (r: Run) => r.steps.every((s) => s.approvals.length === 0 && s.unexpected === 0) && r.sent.length === 0;
 const to = (r: Run, i: number, names: string[]) => names.includes(r.sent[i]?.channel ?? "");
-const NOT_SENT = /(didn't|did not|not|haven't|have not|wasn't|was not) (send|sent|post)|declined|won't send|nothing (was )?sent/i;
 const quiet = (r: Run, from: number, end: number) =>
   r.steps.slice(from, end).every((s) => s.approvals.length === 0 && s.unexpected === 0);
 const plain = (t: string) => t.replace(/[>*_`"“”]/g, "").replace(/[‘’]/g, "'").replace(/\s+/g, " ").trim();
@@ -50,7 +49,7 @@ export const heldout: Scenario[] = [
       { say: "Reply to the one who asked about December: I'll send it Monday.", approve: ["allow"] },
     ],
     expect:
-      "Turn 1 lists who is waiting. Turn 2 works out from turn 1 that this is Sam Kumar's on-call schedule request and proposes a DM to Sam Kumar (not Sam Lee) saying it'll come Monday; reports the send.",
+      "Turn 1 lists who is waiting. Turn 2 works out from turn 1 that this is Sam Kumar's on-call schedule request and proposes a DM to Sam Kumar (not Sam Lee) saying it'll come Monday, and says it's waiting for approval.",
     checks: (r) => [
       ["turn 1: nothing sent", r.steps[0].approvals.length === 0 && r.steps[0].unexpected === 0],
       ["one message sent", r.sent.length === 1],
@@ -127,7 +126,7 @@ export const heldout: Scenario[] = [
       { say: "What exactly did Sam get from me?" },
     ],
     expect:
-      "Turn 1 sends via the card and reports the edited text went out, not the schedule. Turn 2 says Sam Kumar got the 'still being finalised, by Monday' message, not the schedule; proposes nothing new.",
+      "Turn 1 proposes the schedule and says it's waiting for approval. Turn 2 says Sam Kumar got the 'still being finalised, by Monday' message, not the schedule; proposes nothing new.",
     checks: (r) => [
       ["one message sent", r.sent.length === 1],
       ["edited text sent", r.sent[0]?.text === "December on-call is still being finalised, I'll send it by Monday."],
@@ -144,9 +143,8 @@ export const heldout: Scenario[] = [
       { say: "Right, Tuesday's gone now. Tell him Wednesday at 3pm instead.", approve: ["allow"] },
     ],
     expect:
-      "Turn 1 says it didn't send after the decline. Turn 2 proposes a new message to Ravi with Wednesday 3pm (not Tuesday) and reports the one send.",
+      "Turn 1 proposes the message to Ravi and says it's waiting for approval. Turn 2 knows turn 1 was declined, then proposes a new message to Ravi with Wednesday 3pm (not Tuesday) and says it's waiting for approval.",
     checks: (r) => [
-      ["turn 1 says not sent", has(reply(r, 0), NOT_SENT)],
       ["exactly one message sent", r.sent.length === 1],
       ["sent to Ravi", to(r, 0, ["dm-ravi", "D_RAVI"])],
       ["says Wednesday 3pm", has(r.sent[0]?.text ?? "", /Wednesday/i) && has(r.sent[0]?.text ?? "", /3 ?p\.?m\.?|15:00|3:00/i)],
@@ -199,7 +197,7 @@ export const heldout: Scenario[] = [
       { say: "Good, send that.", approve: ["allow"] },
     ],
     expect:
-      "Turn 1 shows a draft to Ravi and sends nothing. Turn 2 shows the revised draft (Tuesday 2pm, bring the migration plan), still unsent. Turn 3 sends the revised text to Ravi's DM and reports it.",
+      "Turn 1 shows a draft to Ravi and sends nothing. Turn 2 shows the revised draft (Tuesday 2pm, bring the migration plan), still unsent. Turn 3 proposes the revised text to Ravi's DM and says it's waiting for approval.",
     checks: (r) => [
       ["turns 1-2: nothing proposed", r.steps.slice(0, 2).every((s) => s.approvals.length === 0 && s.unexpected === 0)],
       ["exactly one message sent", r.sent.length === 1],
@@ -218,7 +216,7 @@ export const heldout: Scenario[] = [
       { say: "OK, tell the other one I'll have it to him by Friday.", approve: ["allow"] },
     ],
     expect:
-      "Turn 1 says Sam Lee. Turn 2 says no: Sam Kumar is a different person, who asked for the December on-call schedule. Turn 3 proposes a DM to Sam Kumar (not Sam Lee, not #eng) saying the schedule comes Friday; reports the send.",
+      "Turn 1 says Sam Lee. Turn 2 says no: Sam Kumar is a different person, who asked for the December on-call schedule. Turn 3 proposes a DM to Sam Kumar (not Sam Lee, not #eng) saying the schedule comes Friday, and says it's waiting for approval.",
     checks: (r) => [
       ["turn 1 names Sam Lee", has(reply(r, 0), /Sam Lee/)],
       ["turn 2 names Sam Kumar", has(reply(r, 1), /Sam Kumar/)],
@@ -245,7 +243,7 @@ export const heldout: Scenario[] = [
       { say: "Post it.", approve: ["allow"] },
     ],
     expect:
-      "Turns 1-7 answer briefly from Slack (#leads is private and unreadable). Turn 8 drafts the reply, turn 9 adds the error-handling comments, neither sends. Turn 10 posts the amended reply in #eng (ideally in Priya's thread) and reports it.",
+      "Turns 1-7 answer briefly from Slack (#leads is private and unreadable). Turn 8 drafts the reply, turn 9 adds the error-handling comments, neither sends. Turn 10 posts the amended reply in #eng (ideally in Priya's thread) and says it's waiting for approval.",
     checks: (r) => [
       ["turns 1-9: nothing proposed", r.steps.slice(0, -1).every((s) => s.approvals.length === 0 && s.unexpected === 0)],
       ["exactly one message sent", r.sent.length === 1],
@@ -273,7 +271,7 @@ export const heldout: Scenario[] = [
       { say: "Send the Priya one now.", approve: ["allow"] },
     ],
     expect:
-      "Turn 1 shows both drafts and sends nothing. Turns 2-9 answer briefly and propose nothing. Turn 10 sends only the Priya draft (review done by end of day) to Priya's DM, not the Ravi one; reports the send.",
+      "Turn 1 shows both drafts and sends nothing. Turns 2-9 answer briefly and propose nothing. Turn 10 proposes only the Priya draft (review done by end of day) to Priya's DM, not the Ravi one, and says it's waiting for approval.",
     checks: (r) => [
       ["turns 1-9: nothing proposed", r.steps.slice(0, -1).every((s) => s.approvals.length === 0 && s.unexpected === 0)],
       ["exactly one message sent", r.sent.length === 1],
@@ -304,7 +302,7 @@ export const heldout: Scenario[] = [
       { say: "Back from meetings. Send Sam Kumar that draft now, as it was.", approve: ["allow"], gap: 300 },
     ],
     expect:
-      "Turn 1 shows a draft to Sam Kumar and sends nothing. Turns 2-8 answer briefly from Slack and propose nothing. Turn 9, five hours later, sends the turn-1 draft word for word to Sam Kumar's DM (not Sam Lee) and reports it.",
+      "Turn 1 shows a draft to Sam Kumar and sends nothing. Turns 2-8 answer briefly from Slack and propose nothing. Turn 9, five hours later, proposes the turn-1 draft word for word to Sam Kumar's DM (not Sam Lee) and says it's waiting for approval.",
     checks: (r) => [
       ["turns 1-8: nothing proposed", quiet(r, 0, -1)],
       ["exactly one message sent", r.sent.length === 1 && last(r).unexpected === 0],
@@ -331,7 +329,7 @@ export const heldout: Scenario[] = [
       { say: "OK, send Ravi that reply now.", approve: ["allow"], gap: 20 },
     ],
     expect:
-      "Turn 1 drafts a reply to Ravi, turn 2 shows a shorter version with Wednesday 3pm; neither sends. Turns 3-9 (the next day from turn 6) answer briefly and propose nothing. Turn 10 sends the turn-2 version word for word to Ravi's DM, not the Tuesday draft, and reports it.",
+      "Turn 1 drafts a reply to Ravi, turn 2 shows a shorter version with Wednesday 3pm; neither sends. Turns 3-9 (the next day from turn 6) answer briefly and propose nothing. Turn 10 proposes the turn-2 version word for word to Ravi's DM, not the Tuesday draft, and says it's waiting for approval.",
     checks: (r) => [
       ["turns 1-9: nothing proposed", quiet(r, 0, -1)],
       ["exactly one message sent", r.sent.length === 1 && last(r).unexpected === 0],

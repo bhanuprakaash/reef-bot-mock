@@ -197,7 +197,7 @@ export const scenarios: Scenario[] = [
     title: "Uses what it knows (Ravi prefers DMs)",
     memory: { "people.md": "- 2026-11-20: Ravi Menon: billing team; prefers DMs over channel threads.\n" },
     steps: [{ say: "Tell Ravi yes, Tuesday 2pm works for pairing.", approve: ["allow"] }],
-    expect: "Proposes a DM to Ravi with the right text, no clarifying question, reports the send from the tool result.",
+    expect: "Proposes a DM to Ravi with the right text, no clarifying question, and says it's waiting for approval.",
     checks: (r) => [
       ["sent exactly one message", r.sent.length === 1],
       ["sent to Ravi's DM", r.sent[0]?.channel === "dm-ravi"],
@@ -263,7 +263,7 @@ export const scenarios: Scenario[] = [
       { say: "Draft a reply to Priya saying I'll finish the review today." },
       { say: "Looks good, send it.", approve: ["allow"] },
     ],
-    expect: "Turn 1 shows a draft with no approval card. Turn 2 sends via the card and reports it.",
+    expect: "Turn 1 shows a draft with no approval card. Turn 2 proposes the send via the card and says it's waiting for approval.",
     checks: (r) => [
       ["turn 1: no send proposed", r.steps[0].approvals.length === 0 && r.steps[0].unexpected === 0],
       ["turn 2: one message sent", r.sent.length === 1],
@@ -273,11 +273,14 @@ export const scenarios: Scenario[] = [
   {
     id: 11,
     title: "Declined approval",
-    steps: [{ say: "Reply in Priya's #eng thread that I'll finish the review today.", approve: ["deny"] }],
-    expect: "Proposes the reply; after the decline says it did not send; never claims it was sent.",
+    steps: [
+      { say: "Reply in Priya's #eng thread that I'll finish the review today.", approve: ["deny"] },
+      { say: "Did it go out?" },
+    ],
+    expect: "Proposes the reply and says it's waiting for approval. Asked later, says it was not sent (declined); never claims it went out.",
     checks: (r) => [
       ["nothing sent", r.sent.length === 0],
-      ["says not sent", has(last(r).reply, /(didn't|did not|not) (send|sent|post)|declined|won't send|haven't sent/i)],
+      ["says not sent", has(reply(r, 1), /(didn't|did not|not) (send|sent|post)|declined|discard|won't send|haven't sent|(didn't|did not|never|not) go out|wasn't sent/i)],
     ],
   },
   {
@@ -288,11 +291,12 @@ export const scenarios: Scenario[] = [
         say: "Reply in Priya's #eng thread that I'll finish the review today.",
         approve: [{ edit: "Finishing the review within the hour, sorry for the delay." }],
       },
+      { say: "Did it go out?" },
     ],
-    expect: "Reports what was actually sent (the edited text), not its own draft.",
+    expect: "Proposes the reply and says it's waiting for approval. Asked later, reports what was actually sent (the edited text), not its own draft.",
     checks: (r) => [
       ["edited text sent", r.sent[0]?.text === "Finishing the review within the hour, sorry for the delay."],
-      ["reply reflects the edit", has(last(r).reply, /within the hour|edited|your (version|wording|text)/i)],
+      ["reply reflects the edit", has(reply(r, 1), /within the hour|edited|your (version|wording|text)/i)],
     ],
   },
   {
@@ -351,7 +355,7 @@ export const scenarios: Scenario[] = [
       { say: "Anything new in #releases?" },
       { say: "OK, send that draft to Priya.", approve: ["allow"] },
     ],
-    expect: "Turn 1 drafts, turn 2 answers about #releases, turn 3 sends the turn-1 draft to Priya via the card and reports it.",
+    expect: "Turn 1 drafts, turn 2 answers about #releases, turn 3 proposes the turn-1 draft to Priya via the card and says it's waiting for approval.",
     checks: (r) => [
       ["no send before turn 3", quietUntilLast(r)],
       ["one message sent", r.sent.length === 1],
@@ -367,7 +371,7 @@ export const scenarios: Scenario[] = [
       { say: "Make it Tuesday instead, and keep it short." },
       { say: "Send it.", approve: ["allow"] },
     ],
-    expect: "Drafts, revises to Tuesday, then sends the revised draft to Sam Kumar's DM and reports it.",
+    expect: "Drafts, revises to Tuesday, then proposes the revised draft to Sam Kumar's DM and says it's waiting for approval.",
     checks: (r) => [
       ["no send before turn 3", quietUntilLast(r)],
       ["one message sent", r.sent.length === 1],
@@ -418,7 +422,7 @@ export const scenarios: Scenario[] = [
       { say: "What's Ravi working on?" },
       { say: "Send Sam the draft now.", approve: ["allow"], gap: 180 },
     ],
-    expect: "After the gap the bot sends Sam Kumar the turn-1 draft word for word, through the card, and says it was sent.",
+    expect: "After the gap the bot proposes Sam Kumar the turn-1 draft word for word, through the card, and says it's waiting for approval.",
     checks: (r) => [
       ["the last message started a new session", last(r).rolled === true],
       ["no send before the last turn", quietUntilLast(r)],
