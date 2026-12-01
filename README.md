@@ -15,7 +15,8 @@ npm run real       # your real Slack, read-only, http://127.0.0.1:4701
 npm test           # battle tests; see docs/testing.md
 ```
 
-Settings: `BOT=catchup` (folder under `bots/`), `MEMORY=push|pull|hybrid`, `PORT`. Real Slack reuses
+Settings: `BOT=catchup` (folder under `bots/`), `MEMORY=push|pull|hybrid`, `MEMORY_AT=message|system`,
+`SESSION=auto|resume|recent|fresh`, `ROLL_IDLE_MIN`, `ROLL_TOKENS`, `PORT`. Real Slack reuses
 the Claude Slack plugin's sign-in from Claude Code.
 
 To see what goes to Anthropic: `npm run proxy`, then start `src/server.ts` with
@@ -27,7 +28,7 @@ To see what goes to Anthropic: `npm run proxy`, then start `src/server.ts` with
 
 ```text
 core.md            core prompt shared by every bot
-bots/<name>/       bot.json (model, effort, memory mode), persona.md, memory/*.md
+bots/<name>/       bot.json (model, effort, memory mode), persona.md, memory/*.md, memory/progress/*.md
 src/bot.ts         one bot turn: query() with lean options, tools, approvals
 src/tools.ts       fake Slack and memory tools (in-process MCP servers)
 src/server.ts      chat server, approval cards, run log

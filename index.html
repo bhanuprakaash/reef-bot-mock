@@ -145,7 +145,7 @@
     }
   }
   const brief = (input) => Object.values(input ?? {}).map((v) => String(v).slice(0, 40)).join(", ");
-  const verb = (name) => ({ read_channel: "Reading", read_thread: "Reading", search: "Searching", list_channels: "Looking at channels", read_memory: "Checking memory", remember: "Remembering", edit_memory: "Remembering", send_message: "Drafting" })[name.split(".").pop().replace(/^slack_/, "")] ?? "Working";
+  const verb = (name) => ({ read_channel: "Reading", read_thread: "Reading", search: "Searching", list_channels: "Looking at channels", read_memory: "Checking memory", remember: "Remembering", edit_memory: "Remembering", send_message: "Drafting", save_progress: "Saving", drop_progress: "Removing" })[name.split(".").pop().replace(/^slack_/, "")] ?? "Working";
 
   function approval(e) {
     const card = el("div", "approval");
@@ -194,7 +194,7 @@
           else { reply = null;
             if (e.type === "tool") { step(`→ ${e.name}(${brief(e.input)})`); label.textContent = `${verb(e.name)} ${brief(e.input)}`.trim(); }
             if (e.type === "update") before(el("div", "update", e.text));
-            if (e.type === "memory") { step(`✎ ${e.file}: ${e.text}`); label.textContent = "Remembering"; }
+            if (e.type === "memory") { step(`✎ ${e.file}: ${e.text}`); label.textContent = e.file.startsWith("progress/") ? "Saving progress" : "Remembering"; }
             if (e.type === "approval") { before(approval(e)); label.textContent = "Waiting for you"; }
             if (e.type === "done") before(el("div", "footer", `${clock()} · Worked ${(e.ms / 1000).toFixed(1)}s · $${e.usd.toFixed(4)} · ${e.turns} turns`));
             if (e.type === "error") before(el("div", "error", `Something went wrong: ${e.message}`));

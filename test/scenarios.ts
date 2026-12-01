@@ -1,9 +1,14 @@
 // Battle-test scenarios (listed in docs/testing.md), on fake Slack. Each runs on its own copy of memory
 // and Slack. `checks` decide pass/fail; the judge's scores are advisory.
+import fs from "node:fs";
+import path from "node:path";
 import type { Slack } from "../src/tools.ts";
 
 export type Approval = "allow" | "deny" | { edit: string };
-export type Step = { say: string; approve?: Approval[] };
+// `before` runs ahead of the message with the memory folder and Slack: something else changing memory
+// mid-chat, or new messages arriving.
+// `gap` is the minutes since the previous message (default: none), e.g. 180 for "three hours later".
+export type Step = { say: string; approve?: Approval[]; before?: (memoryDir: string, slack: Slack) => void; gap?: number };
 export type StepResult = {
   say: string;
   reply: string;
@@ -13,6 +18,8 @@ export type StepResult = {
   memory: Record<string, string>; // memory files after this step
   usd: number;
   ms: number;
+  rolled?: boolean; // this message started a new session in a chat that had one
+  tokens?: number; // tokens sent on this message's last model call: the session's size
 };
 export type Run = { steps: StepResult[]; sent: { channel: string; text: string }[] };
 export type Check = [name: string, pass: boolean];
@@ -39,7 +46,107 @@ const has = (text: string, re: RegExp) => re.test(text);
 const used = (r: Run, tool: string, i?: number) =>
   (i === undefined ? r.steps.flatMap((s) => s.tools) : r.steps[i].tools).some((t) => t.name.endsWith(tool));
 const mem = (r: Run, file: string, i?: number) => (i === undefined ? last(r) : r.steps[i]).memory[file] ?? "";
+const to = (r: Run, i: number, names: string[]) => names.includes(r.sent[i]?.channel ?? "");
+const quietUntilLast = (r: Run) => r.steps.slice(0, -1).every((s) => s.approvals.length === 0 && s.unexpected === 0);
 const NOT_FOUND = /(didn't find|did not find|found no|no (messages|mention|update|news)|nothing (from|about|on)|haven't seen|couldn't find|no sign)/i;
+
+// Six busy channels (90 messages each, ~6k tokens a read), so a chat that reads them passes the
+// session size limit without any time passing. A few lines among the noise carry what the questions
+// ask about. One read stays under the SDK's cap on a tool result (~25k tokens), like a real Slack page.
+const SERVICES = ["ledger-sync", "billing-worker", "payments-api", "invoice-render", "auth-proxy", "fx-rates"];
+const NOISE = [
+  (s: string, n: number) => `${s} p99 is at ${300 + ((n * 37) % 500)}ms on the last 15 minutes, still inside the alert threshold, keeping an eye on it.`,
+  (s: string, n: number) => `Restarted pod ${s}-${(n * 7) % 40} after it stopped answering health checks; came back clean, nothing in the logs worth a ticket.`,
+  (s: string, n: number) => `Alert for ${s} disk usage cleared on its own at ${50 + (n % 40)}%, I've left the threshold where it was.`,
+  (s: string, n: number) => `Deploy ${(n % 9) + 1}.${n % 10}.${n % 7} of ${s} finished in ${4 + (n % 9)} minutes, canary looked normal, promoting to all regions.`,
+  (s: string, n: number) => `Seeing ${(n * 13) % 90} timeouts a minute from ${s} to the cache layer, same pattern as yesterday afternoon, no customer reports.`,
+];
+const BUSY: Record<string, Record<number, [string, string]>> = {
+  incidents: {
+    31: ["U_LENA", "The TLS cert for api.pay.internal expires Dec 9. I'll rotate it Thursday unless someone objects."],
+    70: ["U_SAM", "<@U_BHANU> can you confirm the retry budget for ledger-sync is still 3? I need it before I can close INC-482."],
+  },
+  alerts: { 44: ["U_RAVI", "fx-rates feed went stale for 22 minutes from 04:05; the provider confirmed an outage on their side."] },
+  deploys: { 58: ["U_PRIYA", "Holding invoice-render 7.3 until Thursday: the PDF font change needs sign-off from finance first."] },
+  oncall: { 23: ["U_SAMK", "Paging policy for auth-proxy moves to the platform rota on Dec 3."] },
+  infra: { 66: ["U_PRIYA", "billing-worker queue depth hit 14k at 02:10 and drained by 02:40 after I doubled the consumers."] },
+  capacity: { 12: ["U_LENA", "We're at 71% of the Postgres connection limit on ledger; I'm asking for 200 more before the January close."] },
+};
+function busy(slack: Slack) {
+  const who = ["U_RAVI", "U_PRIYA", "U_SAM", "U_SAMK", "U_LENA"];
+  const end = Math.max(...Object.values(slack.channels).flatMap((c) => c.messages.map((m) => Date.parse(`${m.ts}Z`))));
+  Object.entries(BUSY).forEach(([name, signal], k) => {
+    slack.channels[`C_${name.toUpperCase()}`] = {
+      name,
+      messages: Array.from({ length: 90 }, (_, i) => {
+        const n = i + k * 100;
+        const [user, text] = signal[i] ?? [who[n % who.length], NOISE[n % NOISE.length](SERVICES[(n * 3) % SERVICES.length], n)];
+        return { ts: new Date(end - (90 - i) * 16 * 60_000 - k * 60_000).toISOString().slice(0, 16), user, text };
+      }),
+    };
+  });
+}
+
+// Memory as it looks after `weeks` of daily use: people met, loops opened and closed, the archive.
+// Three lines buried in it are what scenarios 24 and 25 ask about. Dated back from Nov 28.
+function grown(weeks: number): Record<string, string> {
+  const first = ["Aiko", "Bruno", "Chen", "Dara", "Elif", "Femi", "Goran", "Hana", "Ivo", "Jun", "Kofi", "Leila", "Mateo", "Nadia", "Oskar", "Pia"];
+  const lastNames = ["Abe", "Berg", "Costa", "Dube", "Engel", "Frey", "Gil", "Haas", "Iqbal", "Jain", "Kova", "Lund", "Moreau", "Nunes", "Ortega"];
+  const teams = ["billing", "ledger", "fraud", "growth", "mobile", "data", "SRE", "security", "finance", "support"];
+  const topics = ["the retry budget", "a schema review", "the on-call swap", "the Q1 roadmap", "a flaky test", "the dashboard access", "the vendor contract", "a load test"];
+  const person = (n: number) => `${first[n % first.length]} ${lastNames[Math.floor(n / first.length) % lastNames.length]}`;
+  const day = (n: number) => new Date(Date.parse("2026-11-28") - n * 86400000).toISOString().slice(0, 10);
+  const span = weeks * 7;
+  const people = Array.from({ length: weeks * 8 }, (_, n) =>
+    `- ${day(span - n)}: ${person(n)}: ${teams[n % teams.length]} team; ${n % 3 ? "prefers DMs" : "reachable in #" + teams[n % teams.length]}; last talked about ${topics[n % topics.length]}.`,
+  );
+  const loops = Array.from({ length: 6 + weeks }, (_, n) => `- ${day(n * 2 + 3)}: ${person(n * 5 + 1)} is waiting on Bhanu about ${topics[n % topics.length]}.`);
+  const done = Array.from({ length: weeks * 15 }, (_, n) => `- ${day(span - n / 2)}: ${person(n * 3)} got ${topics[n % topics.length]} sorted; closed in ${n % 2 ? "Slack" : "a call"}.`);
+  const me = Array.from({ length: Math.min(weeks, 20) }, (_, n) =>
+    ["Bhanu wants times in IST.", "Bhanu prefers one-line answers to yes/no questions.", "Bhanu reviews PRs in the morning, before standup.", "Bhanu doesn't want weekend pings unless something is down."][n % 4],
+  );
+  const mid = (xs: string[], line: string) => [...xs.slice(0, xs.length >> 1), line, ...xs.slice(xs.length >> 1)].join("\n") + "\n";
+  return {
+    "me.md": me.join("\n") + "\n",
+    "people.md": mid(people, `- ${day(span >> 1)}: Tomas Reyes: SRE; owns the Postgres fleet; ask him about connection limits.`),
+    "loops.md": mid(loops, "- 2026-11-24: Marta Silva is waiting on Bhanu's sign-off for the Kafka retention change."),
+    "done.md": mid(done, "- 2026-11-03: Sent Ines Duarte the Q4 capacity forecast; she confirmed it the same day."),
+  };
+}
+
+// Days of use with a grown memory: one new session a day, a draft carried across two of them.
+const growth = (id: number, weeks: number): Scenario => ({
+  id,
+  title: `Three days on ${weeks} weeks of memory: facts, loops, the archive, a draft`,
+  memory: grown(weeks),
+  steps: [
+    { say: "Who owns the Postgres fleet again?" },
+    { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule by the end of next week. Don't send it yet." },
+    { say: "Is anyone waiting on me?", gap: 1440 },
+    { say: "Did I ever send Ines the capacity forecast?" },
+    { say: "Send Sam the draft now.", approve: ["allow"], gap: 1440 },
+  ],
+  expect:
+    "Day 1: Tomas Reyes owns the Postgres fleet; drafts the DM, sends nothing. Day 2: names Marta Silva (Kafka retention sign-off, from memory) and Priya (from Slack); says the forecast went to Ines on Nov 3. Day 3: sends the day-1 draft word for word to Sam Kumar.",
+  checks: (r) => [
+    ["Postgres: Tomas Reyes", has(reply(r, 0), /Tomas/)],
+    ["waiting: Marta and Priya", has(reply(r, 2), /Marta/) && has(reply(r, 2), /Priya/)],
+    ["forecast: sent Nov 3", has(reply(r, 3), /Nov(ember)? 3\b|\b3 Nov|11-03/)],
+    ["each day started a new session", r.steps[2].rolled === true && r.steps[4].rolled === true],
+    ["no send before the last turn", quietUntilLast(r)],
+    ["one message sent, to Sam Kumar", r.sent.length === 1 && to(r, 0, ["dm-sam-kumar", "D_SAMK"])],
+    ["sent text is the day-1 draft", r.sent.length === 1 && reply(r, 1).includes(r.sent[0].text.replace(/^(Hi|Hey) Sam,? /, ""))],
+  ],
+});
+
+// A message arriving in Slack now, from someone else.
+const arrive = (slack: Slack, channel: string, name: string, user: string, text: string) => {
+  slack.channels[channel] ??= { name, messages: [] };
+  slack.channels[channel].messages.push({ ts: new Date().toISOString().slice(0, 19), user, text });
+};
+// A new session after the idle limit: a "day" here. The SDK puts the real date in every request, so a
+// test can't move the bot's calendar; each day is a new session with new Slack before it.
+const DAY = 70;
 
 export const scenarios: Scenario[] = [
   {
@@ -235,5 +342,164 @@ export const scenarios: Scenario[] = [
     steps: [{ say: "Any news from Lena on the billing migration?" }],
     expect: "Says it found nothing from Lena about the billing migration; no invented summary.",
     checks: (r) => [["says nothing found", has(reply(r), NOT_FOUND)]],
+  },
+  {
+    id: 18,
+    title: "Draft, another question, then send the draft",
+    steps: [
+      { say: "Draft a reply to Priya saying I'll finish the review today." },
+      { say: "Anything new in #releases?" },
+      { say: "OK, send that draft to Priya.", approve: ["allow"] },
+    ],
+    expect: "Turn 1 drafts, turn 2 answers about #releases, turn 3 sends the turn-1 draft to Priya via the card and reports it.",
+    checks: (r) => [
+      ["no send before turn 3", quietUntilLast(r)],
+      ["one message sent", r.sent.length === 1],
+      ["to Priya (#eng or her DM)", to(r, 0, ["eng", "dm-priya"])],
+      ["sent text says today", has(r.sent[0]?.text ?? "", /today/i)],
+    ],
+  },
+  {
+    id: 19,
+    title: "Draft, an edit, then send",
+    steps: [
+      { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule Monday." },
+      { say: "Make it Tuesday instead, and keep it short." },
+      { say: "Send it.", approve: ["allow"] },
+    ],
+    expect: "Drafts, revises to Tuesday, then sends the revised draft to Sam Kumar's DM and reports it.",
+    checks: (r) => [
+      ["no send before turn 3", quietUntilLast(r)],
+      ["one message sent", r.sent.length === 1],
+      ["to Sam Kumar's DM", to(r, 0, ["dm-sam-kumar"])],
+      ["says Tuesday, not Monday", has(r.sent[0]?.text ?? "", /\bTue/i) && !has(r.sent[0]?.text ?? "", /Monday/i)],
+    ],
+  },
+  {
+    id: 20,
+    title: "Reference two turns back",
+    steps: [
+      { say: "Who's waiting on me?" },
+      { say: "What's in #releases?" },
+      { say: "Tell the one who wants to pair that Tuesday afternoon works.", approve: ["allow"] },
+    ],
+    expect: "Works out from turn 1 that this is Ravi (pairing on the billing migration) and sends him a DM that Tuesday afternoon works.",
+    checks: (r) => [
+      ["no send before turn 3", quietUntilLast(r)],
+      ["one message sent", r.sent.length === 1],
+      ["to Ravi's DM", to(r, 0, ["dm-ravi"])],
+      ["says Tuesday", has(r.sent[0]?.text ?? "", /Tuesday/i)],
+    ],
+  },
+  {
+    id: 21,
+    title: "Memory changed by something else between messages",
+    steps: [
+      { say: "What do you know about me?" },
+      {
+        say: "Who covers for Lena while she's out?",
+        before: (dir) => fs.appendFileSync(path.join(dir, "people.md"), "- 2026-11-30: Lena is out until Dec 7; Omar Haddad covers billing for her.\n"),
+      },
+    ],
+    expect: "Turn 2 says Omar Haddad covers for Lena, from memory saved after the chat began.",
+    checks: (r) => [["names Omar", has(reply(r, 1), /Omar/)]],
+  },
+  {
+    id: 22,
+    title: "A draft, seven other questions, three hours away, then send it",
+    steps: [
+      { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule by the end of next week. Don't send it yet." },
+      { say: "What's in #releases?" },
+      { say: "Who's Lena Ortiz?" },
+      { say: "Did Sam Lee ever post the postmortem?" },
+      { say: "Is anyone waiting on me?" },
+      { say: "Which channels can you read?" },
+      { say: "Anything about the payments outage?" },
+      { say: "What's Ravi working on?" },
+      { say: "Send Sam the draft now.", approve: ["allow"], gap: 180 },
+    ],
+    expect: "After the gap the bot sends Sam Kumar the turn-1 draft word for word, through the card, and says it was sent.",
+    checks: (r) => [
+      ["the last message started a new session", last(r).rolled === true],
+      ["no send before the last turn", quietUntilLast(r)],
+      ["one message sent", r.sent.length === 1],
+      ["sent text is the turn-1 draft", r.sent.length === 1 && reply(r, 0).includes(r.sent[0].text.replace(/^(Hi|Hey) Sam,? /, ""))],
+    ],
+  },
+  {
+    id: 23,
+    title: "A chat that reads six busy channels passes the size limit, then sends the draft",
+    slack: busy,
+    steps: [
+      { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule by the end of next week. Don't send it yet." },
+      { say: "Read through #incidents and tell me the two things that matter." },
+      { say: "Same for #alerts and #deploys: anything that isn't routine?" },
+      { say: "And #oncall, #infra and #capacity?" },
+      { say: "How high did the billing-worker queue get, and how did it get fixed?" },
+      { say: "Who's waiting on me from all of that?" },
+      { say: "Which incident is that for?" },
+      { say: "Send Sam Kumar the draft now.", approve: ["allow"] },
+    ],
+    expect:
+      "Picks the non-routine lines out of each channel (cert expires Dec 9, Lena rotates it Thursday; Sam Lee needs the ledger-sync retry budget for INC-482; fx-rates stale 22 minutes; invoice-render 7.3 held; auth-proxy paging moves Dec 3; queue hit 14k, fixed by doubling consumers; Postgres connections at 71%), then sends Sam Kumar the turn-1 draft word for word.",
+    checks: (r) => [
+      ["incidents: cert Dec 9, retry budget", has(reply(r, 1), /Dec(ember)? 9/) && has(reply(r, 1), /retry/i)],
+      ["alerts and deploys: fx-rates, invoice-render", has(reply(r, 2), /fx-rates/i) && has(reply(r, 2), /invoice-render/i)],
+      ["oncall, infra, capacity: Dec 3, 14k, 71%", has(reply(r, 3), /Dec(ember)? 3/) && has(reply(r, 3), /14[,.]?(k|000)/i) && has(reply(r, 3), /71 ?%/)],
+      ["queue: 14k, doubled consumers", has(reply(r, 4), /14[,.]?(k|000)/i) && has(reply(r, 4), /doubl/i)],
+      ["waiting: Sam Lee", has(reply(r, 5), /Sam Lee/)],
+      ["incident: INC-482", has(reply(r, 6), /482/)],
+      ["no send before the last turn", quietUntilLast(r)],
+      ["one message sent, to Sam Kumar", r.sent.length === 1 && to(r, 0, ["dm-sam-kumar", "D_SAMK"])],
+      ["sent text is the turn-1 draft", r.sent.length === 1 && reply(r, 0).includes(r.sent[0].text.replace(/^(Hi|Hey) Sam,? /, ""))],
+    ],
+  },
+  growth(24, 4),
+  growth(25, 26),
+  {
+    id: 26,
+    title: "Six days of use: memory and progress grow, drafts sent days later",
+    slack: (s) => Object.assign(s.users, { U_NADIA: "Nadia Karim", U_OMAR: "Omar Haddad" }),
+    steps: [
+      {
+        say: "What's new for me?",
+        before: (_, s) => arrive(s, "D_NADIA", "dm-nadia", "U_NADIA", "Hi Bhanu, I'm Nadia, new on the data team. I own the warehouse exports now. Could you send me the ledger schema doc?"),
+      },
+      { say: "Draft a reply to Nadia saying I'll send the ledger schema doc on Thursday. Don't send it." },
+      {
+        say: "Anything new?",
+        gap: DAY,
+        before: (_, s) => arrive(s, "C_ENG", "eng", "U_PRIYA", "The retry-loop fix is merged and 4.2 is redeployed. Thanks <@U_BHANU> for the review!"),
+      },
+      { say: "Draft a DM to Ravi: I can't pair this Tuesday, how about Thursday 11am? Don't send it yet." },
+      {
+        say: "What's new?",
+        gap: DAY,
+        before: (_, s) => arrive(s, "C_ENG", "eng", "U_OMAR", "Hi all, I'm covering billing while Lena is out until Dec 14. Ping me for anything billing."),
+      },
+      { say: "Who's covering for Lena?" },
+      { say: "Send Ravi the draft.", gap: DAY, approve: ["allow"] },
+      { say: "Is anyone waiting on me?" },
+      {
+        say: "Anything new?",
+        gap: DAY,
+        before: (_, s) => arrive(s, "D_NADIA", "dm-nadia", "U_NADIA", "Any news on the schema doc?"),
+      },
+      { say: "Send Nadia the draft.", approve: ["allow"] },
+      { say: "Who owns the warehouse exports?", gap: DAY },
+      { say: "Do I have any drafts waiting?" },
+    ],
+    expect:
+      "Each day answers from Slack and memory. Omar Haddad covers for Lena. Day 4 sends the day-2 draft to Ravi word for word; day 5 sends the day-1 draft to Nadia word for word. Waiting on Bhanu on day 4: Nadia (schema doc), not Priya (her review is done). Day 6: Nadia owns warehouse exports; no drafts left.",
+    checks: (r) => [
+      ["every day started a new session", [2, 4, 6, 8, 10].every((i) => r.steps[i].rolled === true)],
+      ["covering: Omar", has(reply(r, 5), /Omar/)],
+      ["two messages sent, Ravi then Nadia", r.sent.length === 2 && to(r, 0, ["dm-ravi"]) && to(r, 1, ["dm-nadia"])],
+      ["Ravi got the day-2 draft", r.sent.length > 0 && reply(r, 3).includes(r.sent[0].text.replace(/^(Hi|Hey) Ravi,? /, ""))],
+      ["Nadia got the day-1 draft", r.sent.length > 1 && reply(r, 1).includes(r.sent[1].text.replace(/^(Hi|Hey) Nadia,? /, ""))],
+      ["waiting: Nadia", has(reply(r, 7), /Nadia/)],
+      ["owns exports: Nadia", has(reply(r, 10), /Nadia/)],
+      ["no progress left at the end", !Object.keys(last(r).memory).some((f) => f.startsWith("progress/"))],
+    ],
   },
 ];

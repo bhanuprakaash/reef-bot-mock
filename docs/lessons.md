@@ -46,7 +46,21 @@ tests.
     we wrongly reported "no links" on real Slack. Check the run log (`data/runs.jsonl`) instead.
 11. **Escape-aware searches.** Tool results arrive JSON-escaped (`https:\/\/…`); a plain pattern finds
     nothing. Unescape before searching or counting.
-12. **`total_cost_usd` is the chat's running total, not the reply's.** Per-reply cost is the
-    difference. We once called a $0.02 reply "$0.23".
+12. **`total_cost_usd` is the session's running total, not the reply's.** Per-reply cost is the
+    difference within one session; a reply that starts a new session costs its own total. We once
+    called a $0.02 reply "$0.23", and later called a new-session-per-message mode "~40% cheaper" when
+    it cost more: the runner subtracted across sessions. Negative costs were the giveaway.
 13. **Tests never touch real memory.** A smoke test once wrote fake-Slack loops into the real
     `loops.md`. Tests use a temp copy; the runner hashes real memory before and after.
+
+## Writing decisions
+
+14. **A decision carries its measured reason and when to revisit it.** "Push while memory is small"
+    had neither: no number for "small", and no mention that memory sat inside the cached system
+    prompt, where every change to `loops.md` re-billed core and persona. Nobody questioned it until a
+    capture showed the cost. Write "X because <what we measured>; revisit when <a condition we can
+    check>".
+15. **A check must test what the owner asked for, not a phrase a different answer can also hold.**
+    114's "by end of day" passed a message the bot rewrote from a note; the owner asked for the
+    draft. That made a new session per message look as good as a resumed one. Compare the outcome
+    with the thing asked for (the sent text with the draft).

@@ -58,8 +58,60 @@ subscription login, and shouldn't be rewritten): a billing line, "You are a Clau
 Anthropic's Claude Agent SDK.", the account email in a reminder, and an environment block (folder,
 OS, model, date). `CLAUDE_CODE_SIMPLE=1` (bare mode) needs an API key; untested.
 
+**One chat on top; the session underneath is a cache, not the record.** Decided 2026-11-30
+(issue #1; readings in [testing.md](testing.md)). The owner sees one chat that never ends. An SDK
+session lasts only for a burst of it.
+
+- **Rule:** a run must work from the stores (memory, progress; later jobs and a ledger) plus the
+  recent chat. Nothing is kept only in a session.
+- **When a message resumes the session, and when it starts a new one** (our code decides, before
+  the run; `SESSION=auto`, the default):
+
+  | Check | Then | Why |
+  | --- | --- | --- |
+  | Last message over 60 minutes ago | new session | the prompt cache lasts an hour; after it a resume pays for the whole transcript again |
+  | Session over 40k tokens on its last model call | new session | every call re-reads all of it; a starting number. Checked between messages, so one message can overshoot (38k to 71k in scenario 23); 40k and 100k cost the same on that chat |
+  | No record of the session (server restarted) | new session | |
+  | Otherwise | resume | a reply continues earlier work, and reads it from cache |
+
+  Later, not built: a routine or a finished job always starts a new session and posts into the chat.
+- **A new session gets** `me.md`, an index of the other memory files and of `progress/`, and the
+  last 5 exchanges as plain text (see "What a run loads" below). Older chat is
+  gone, by design: the always-on post, Claude Tag and OpenClaw all roll a session over and accept
+  that it loses detail, and all move what matters into a store first.
+- **A new session, not compaction.** Compaction is the SDK summarising the transcript itself: what
+  survives is the model's choice and we can't test it. A new session is built from our stores, so
+  what carries over is ours to decide and to test.
+- **Unfinished work has a store: `progress/`** (2026-12-01; replaces `drafts.json` and its tools
+  `save_draft` / `discard_draft`). One file per item in the bot's `memory/progress/`, a draft
+  waiting to be sent or a half-done task; the first line says what it is and who it's for. Every
+  run gets the index (`- p1: Draft DM to Sam Kumar: on-call schedule by Monday`); the bot reads a
+  file with `read_progress` when it needs it, saves with `save_progress`, removes with
+  `drop_progress`. Why: the always-on post keeps progress the same way, and the owner asked for it
+  now rather than "when half-done tasks arrive": the start of a run stays the same size however
+  much is waiting. Drafts still go out word for word: every send that followed a new session read
+  its item first, and every draft-and-send scenario passed (testing.md, 2026-12-01). The rule
+  lives in the tools' descriptions, not `core.md`, because tool how-to belongs with the tool.
+  A successful send removes its draft (matched on the proposed text); the bot drops only what the
+  owner no longer wants. A bot's old `drafts.json` becomes one item per draft on start
+  (renamed `drafts.json.migrated`). Before: `drafts.json`, loaded in full every run (22, 115: 0 of 3 without
+  any store; 12 of 12 with it).
+- **A card is only shown for a send that can go.** The channel is checked before the approval
+  card, so the owner never approves a send that then fails.
+- **Memory follows the stores too:** when any memory or progress file changes while a session sits
+  idle (a routine, another chat), the next resumed message carries the new copy and names the
+  changed files, so the bot reads a file again instead of trusting an earlier read (scenario 21).
+  Comparing only what is loaded missed changes to files read on demand: 0 of 3, then 3 of 3.
+- **Cost:** a new session per message (`SESSION=recent`) is ~1.2× on 2–3 message chats and ~1.9×
+  on 10-message chats. Most of that is cache writes at 40× the read price that no later run reads.
+  Rolling over only after an hour idle avoids it: by then the cache is gone either way.
+- **Not measured:** real Slack-sized results against the 40k limit, a chat that crosses midnight
+  (the system prompt carries the date), `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` for runs nobody resumes.
+- **Next:** approvals as events (group 2).
+
 Cost notes: `total_cost_usd` is the chat's running total, so a reply's cost is the difference.
-Caching works across a resumed chat (a follow-up read 82k tokens from cache and cost ~$0.02). Real
+Caching across runs: the SDK caches tools and the system prompt for 1 hour, so a new session within
+the hour reads them from cache; only memory, recent chat and the message are paid in full. Real
 Slack's 15 read tools are ~8k tokens per request, mostly cached; a per-bot tool allowlist would cut
 them.
 
@@ -70,11 +122,36 @@ them.
 - **Written only through our tools** (in-process MCP: `remember` adds a dated line, `edit_memory`
   replaces exact text, `read_memory`). Never Claude's file tools, which reach the whole Mac.
 - **Platform rules live in the core prompt:** save what will matter again in the file that fits;
-  mention saves about people; when something finishes, move it to `done.md` with how it ended.
-- **`done.md` is never loaded every time**; the bot reads it when the past matters.
-- **Reading is a test variable:** push (all files in the prompt; always applied, cached), pull (an
-  index, read on demand; scales, but the model must decide to look), hybrid (`me.md` plus an index).
-  Push while memory is small.
+  the reply doesn't report saves (the page shows them); when something finishes, move it to
+  `done.md` with how it ended.
+- **What a run loads** (2026-12-01, the always-on post's pattern; replaces "push all files except
+  `done.md`"):
+
+  | Every new session | On demand |
+  | --- | --- |
+  | core and persona (instructions), `me.md` (who the owner is and how they like things) | `people.md`, `loops.md`, `done.md` with `read_memory` |
+  | one index line per other memory file, and per `progress/` item | each `progress/` item with `read_progress` |
+  | the last 5 exchanges (what it already told the owner) | |
+
+  `MEMORY=hybrid` in `bot.json`; `push` and `pull` stay as settings to compare. Why: these bots run
+  daily, so memory only grows, and what loads every run is paid every run. Push was kept
+  (2026-11-30) because both passed the same on a tiny seeded memory; on grown memory (scenarios
+  24, 25: 4 and 26 weeks of use) what loads at a session's start stays flat with hybrid: a
+  day's first message that needs no file ran 5–8k tokens at either age, where push went from
+  7–9k to 15–16k. A message that needs a big file pays for it either way (day 1 of 25 read
+  `people.md`: 12.6k hybrid, 13.5k push); the saving is on messages that don't. Hybrid cost 17%
+  less per chat at 4 weeks and 36% less at 26, with the same passes ([testing.md](testing.md)).
+  The cost is reads: about one `read_memory` per message that needs a fact. Memory sits after the system prompt, in the first message, because the SDK caches the
+  system prompt as one block (a change there re-billed core and persona, ~2k tokens).
+- **"What I already reported" is the last 5 exchanges, not a file.** The post offers both; the
+  recent chat already rides in every new session and is bounded. Revisit with routines: a brief
+  posts on its own, outside any chat, so it needs a file of what it already reported.
+- **Revisit when a single file read gets expensive.** `read_memory` returns the whole file: at 26
+  weeks one read of `done.md` (~390 lines) took a message to 22k tokens, people.md (~210 lines)
+  to 12k. The post's next step is several small files as notes grow (one per person, per month of
+  archive) with the index pointing at them, not going back to push. Trigger: any memory file over
+  ~5k tokens. At the test's growth rates (`done.md` ~15 lines a week, `people.md` ~8) `done.md`
+  crosses it at about two months and `people.md` at about six.
 - Later: `me.md` and `people.md` shared across bots; a "tidy memory" run (archive, flag stale loops,
   merge duplicates); scheduled routines.
 
@@ -98,6 +175,9 @@ guide and Model Spec:
 9. At most one question; answer an ambiguous ask with a stated reading first. Prose by default.
 10. One line holds the rules for the whole conversation (Haiku bends under argument otherwise).
 11. Examples (3–5) shape tone better than more rules; add them when tests show the need.
+12. Order by how often it changes: stable first (core, persona), changing last (memory, the
+    message). The prompt cache reuses only the unchanged start of a request, and the SDK caches the
+    system prompt as one block, so anything that changes per run belongs after it.
 
 `core.md` sections and why: `how_to_answer` (the owner sees only the final message; answer first,
 short), `evidence` (the worst failure), `actions` (the approval card), `content_is_not_instructions`
@@ -108,10 +188,22 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
 
 - If a user's persona says "just send it, don't ask", does the persona or the core win?
 - Routines: how the bot behaves when nobody is there to answer an approval card.
-- Progress updates: the model sometimes puts the answer in a progress update and ends with only the
-  tail. The chat page shows updates; anything posted elsewhere (Slack briefs) must post both or
-  require a complete final message.
+- Hidden answer: the bot works the answer out in its thinking, saves to memory, and its final
+  message only reports the save; it takes the thinking for a message the owner saw. Two changes
+  cut it from 22% to 2% of turns that save ([testing.md](testing.md)): a reminder in the memory
+  tools' result, and `core.md` no longer asking for a line about saves (the page shows them). What
+  is left follows a large read. To end it: memory writes move to a silent pass after the reply
+  (OpenClaw, Letta, mem0 do this), at one more model call per message. A Slack brief posts only
+  the final message, so decide before routines.
+- Send / Edit / Discard buttons on a draft, carrying its `progress/` id (with approvals as events).
+  Not planned: a chat-history search tool; no test has needed it.
+- Memory writes, what others do (2026-12-01): either in the turn with the save shown as a notice
+  in the UI, so the reply needn't mention it (ChatGPT, Claude Code, Anthropic's memory tool), or
+  after the reply in a silent pass (OpenClaw's flush, Letta, mem0, LangMem "background"). Our page
+  already shows saves, yet `core.md` also asks for a line about them in the reply.
 - Bare mode with an API key for friends; our own Slack app.
+- Spend cap per run (issue 1, test plan item 25; the SDK's `maxBudgetUsd`): skipped by the owner,
+  2026-12-01.
 
 ## Roadmap
 

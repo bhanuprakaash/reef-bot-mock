@@ -3,7 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { PermissionResult } from "@anthropic-ai/claude-agent-sdk";
-import { loadBot, runTurn, type Emit } from "./bot.ts";
+import { loadBot, runTurn, type Emit, type Exchange } from "./bot.ts";
 import { ensureMemory, loadSlack } from "./tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
@@ -19,10 +19,13 @@ const realSlack = process.env.SLACK === "real";
 const slack = realSlack ? null : loadSlack(path.join(root, "fixtures", "slack.json"));
 const sessions = new Map<string, { id: string; usd: number }>(); // thread id -> SDK session, its cost so far
 const approvals = new Map<string, (r: PermissionResult) => void>();
+const histories = new Map<string, Exchange[]>(); // thread id -> its exchanges, for a new session
 
 async function chat(thread: string, prompt: string, emit: Emit, signal: AbortSignal) {
   const started = Date.now();
   const prev = sessions.get(thread);
+  const history = histories.get(thread) ?? [];
+  let reply = "";
   const { sessionId, log, result } = await runTurn({
     bot,
     botDir,
@@ -30,8 +33,12 @@ async function chat(thread: string, prompt: string, emit: Emit, signal: AbortSig
     memoryMode,
     slack,
     sessionId: prev?.id,
+    history,
     prompt,
-    emit,
+    emit: (e) => {
+      if (e.type === "text") reply += e.text;
+      emit(e);
+    },
     signal,
     approve: (tool, input) => {
       const id = randomUUID();
@@ -42,9 +49,10 @@ async function chat(thread: string, prompt: string, emit: Emit, signal: AbortSig
       });
     },
   });
-  // total_cost_usd is the session's running total; this reply's cost is the difference.
-  const usd = (result?.total_cost_usd ?? 0) - (prev?.usd ?? 0);
+  // total_cost_usd is the session's running total: subtract only when the session was resumed.
+  const usd = (result?.total_cost_usd ?? 0) - (sessionId === prev?.id ? prev.usd : 0);
   if (sessionId) sessions.set(thread, { id: sessionId, usd: result?.total_cost_usd ?? 0 });
+  histories.set(thread, [...history, { say: prompt, reply: (result as { result?: string } | undefined)?.result || reply }]);
   emit({ type: "done", ok: result?.subtype === "success", ms: Date.now() - started, usd, turns: result?.num_turns });
   fs.appendFileSync(runsFile, JSON.stringify({ at: new Date().toISOString(), thread, prompt, memoryMode, model: bot.model, usd, log }) + "\n");
 }

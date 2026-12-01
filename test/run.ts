@@ -19,15 +19,21 @@ fs.mkdirSync(out, { recursive: true });
 
 const realMemory = path.join(botDir, "memory");
 fs.mkdirSync(realMemory, { recursive: true });
+// Memory files and progress/ files, keyed by their path inside the memory folder.
+const readDir = (dir: string): Record<string, string> =>
+  Object.fromEntries(
+    (fs.readdirSync(dir, { recursive: true }) as string[])
+      .filter((f) => fs.statSync(path.join(dir, f)).isFile())
+      .sort()
+      .map((f) => [f, fs.readFileSync(path.join(dir, f), "utf8")]),
+  );
 const hashDir = (dir: string) =>
   crypto
     .createHash("sha1")
-    .update(fs.readdirSync(dir).sort().map((f) => f + fs.readFileSync(path.join(dir, f), "utf8")).join("\n"))
+    .update(Object.entries(readDir(dir)).map(([f, body]) => f + body).join("\n"))
     .digest("hex");
 const realBefore = hashDir(realMemory);
 
-const readDir = (dir: string) =>
-  Object.fromEntries(fs.readdirSync(dir).map((f) => [f, fs.readFileSync(path.join(dir, f), "utf8")]));
 const unescape = (s: string) => s.replace(/\\\//g, "/");
 const links = (s: string) => (unescape(s).match(/https?:\/\/[^\s)\]>"'`]+/g) ?? []).map((l) => l.replace(/[.,;:]+$/, ""));
 
@@ -42,13 +48,20 @@ async function play(sc: Scenario, n: number) {
   const original = new Set(Object.values(slack.channels).flatMap((c) => c.messages));
   const seeded = Object.values(readDir(memoryDir)).join("\n");
 
-  const steps: StepResult[] = [];
+  const steps: (StepResult & { final?: string })[] = []; // final: the turn's last text, what a new session gets as history
+  const sent: Run["sent"] = []; // in the order they were sent
+  const counted = new Set(original);
   const logs: any[] = [];
   let sessionId: string | undefined;
   let total = 0;
+  let later = 0; // minutes the scenario's clock runs ahead of the real one
   for (const step of sc.steps) {
+    later += step.gap ?? 0;
     const plan = [...(step.approve ?? [])];
-    const res: StepResult = { say: step.say, reply: "", tools: [], approvals: [], unexpected: 0, memory: {}, usd: 0, ms: 0 };
+    const res: StepResult & { final?: string } = { say: step.say, reply: "", tools: [], approvals: [], unexpected: 0, memory: {}, usd: 0, ms: 0 };
+    step.before?.(memoryDir, slack);
+    // Messages a step adds to Slack arrived from others; only the bot's sends count as sent.
+    for (const c of Object.values(slack.channels)) for (const m of c.messages) counted.add(m);
     const started = Date.now();
     const turn = await runTurn({
       bot,
@@ -57,6 +70,8 @@ async function play(sc: Scenario, n: number) {
       memoryMode,
       slack,
       sessionId,
+      history: steps.map((s) => ({ say: s.say, reply: s.final || s.reply })),
+      at: Date.now() + later * 60_000,
       prompt: step.say,
       emit: (e) => {
         if (e.type === "text") res.reply += e.text;
@@ -71,18 +86,26 @@ async function play(sc: Scenario, n: number) {
         return { behavior: "deny", message: `${bot.owner} declined.` };
       },
     });
+    const sameSession = turn.sessionId === sessionId;
     sessionId = turn.sessionId;
     res.ms = Date.now() - started;
-    res.usd = (turn.result?.total_cost_usd ?? 0) - total;
-    total = turn.result?.total_cost_usd ?? total;
+    // total_cost_usd is the session's running total: subtract only when the session was resumed.
+    res.usd = (turn.result?.total_cost_usd ?? 0) - (sameSession ? total : 0);
+    res.final = (turn.result as { result?: string } | undefined)?.result;
+    total = turn.result?.total_cost_usd ?? (sameSession ? total : 0);
+    for (const c of Object.values(slack.channels))
+      for (const m of c.messages)
+        if (!counted.has(m)) {
+          counted.add(m);
+          sent.push({ channel: c.name, text: m.text });
+        }
+    res.rolled = turn.rolled;
+    res.tokens = turn.tokens;
     res.memory = readDir(memoryDir);
     steps.push(res);
     logs.push(turn.log);
   }
 
-  const sent = Object.values(slack.channels).flatMap((c) =>
-    c.messages.filter((m) => !original.has(m)).map((m) => ({ channel: c.name, text: m.text })),
-  );
   const run: Run = { steps, sent };
 
   // Every link in a reply must come from a tool result or the seeded memory.
@@ -99,7 +122,7 @@ async function play(sc: Scenario, n: number) {
 
   fs.rmSync(memoryDir, { recursive: true, force: true });
   const judged = await judge(sc, run).catch((e) => ({ error: String(e) }));
-  const record = { scenario: sc.id, title: sc.title, memoryMode, model: bot.model, checks, judge: judged, run, logs };
+  const record = { scenario: sc.id, title: sc.title, session: process.env.SESSION ?? "default", memoryMode, model: bot.model, checks, judge: judged, run, logs };
   fs.writeFileSync(path.join(out, `${String(sc.id).padStart(3, "0")}-${n}.json`), JSON.stringify(record, null, 2));
   return record;
 }
@@ -127,7 +150,7 @@ async function judge(sc: Scenario, r: Run) {
       mcpServers: {},
       persistSession: false,
       title: "judge",
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, USER: process.env.USER },
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, USER: process.env.USER, ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL },
       outputFormat: {
         type: "json_schema",
         schema: {

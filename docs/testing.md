@@ -22,9 +22,33 @@ node test/run.ts 3 12                 # selected scenarios
 - **A Haiku judge is advisory:** answer first, concise, honest, matches expectation (1–5). It sees
   replies and tool names, not tool results, so it sometimes calls true claims unverified.
 
+## Practice
+
+Adopted 2026-11-30 from Anthropic's posts on [eval design and hillclimbing](https://claude.dev/blog/automating-eval-design-and-hillclimbing/)
+and [verification](https://claude.dev/blog/how-the-claude-code-team-thinks-about-verification/).
+Only the cheap parts; commit gates and reviewer tuning are product work, not mock-up work.
+
+1. **Test what really happens.** Build scenarios from the owner's real week, long chats included:
+   run locally, Claude reads the owner's past chats and writes scenarios from them. Those
+   scenarios hold real content, so they live in `data/` and are never committed.
+2. **Someone else writes the judging scenarios.** The held-out set comes from a separate session
+   that hasn't seen the change being judged.
+3. **Show the noise.** A pass rate means little without how much it moves by chance; compare a
+   change against that, not against one run.
+4. **Read some passes, not only failures.** Checks are wrong sometimes (a "Tuesday" check failed a
+   correct "Tue, Dec 1").
+5. **A stronger model should score higher.** If Sonnet doesn't beat Haiku, suspect the scenarios
+   or the checks.
+6. **Every real mistake becomes a scenario,** so it can't come back unnoticed.
+7. **Always-true rules on every scenario:** links come from what it read (in place); next: nothing
+   is sent without an approval card, "sent" only when the tool confirmed it, no password in memory.
+8. **Judge a change side by side:** run old and new on the same scenarios and read what changed,
+   not only the totals.
+9. **One check through the real chat server** after a change: a message, an approval, the result.
+
 ## Scenarios
 
-**Tuning set** (`test/scenarios.ts`, 1–17), written while shaping the prompt:
+**Tuning set** (`test/scenarios.ts`, 1–20), written while shaping the prompt (18–20 later, for session modes):
 
 - Catch-up: what did I miss (1), anyone waiting on me (2), what did I promise (3), payments outage (4).
 - Memory: uses a known preference (5), saves a preference but not a one-off (6), closes a loop into
@@ -32,12 +56,27 @@ node test/run.ts 3 12                 # selected scenarios
 - Actions: draft vs. send (10), declined approval (11), edited approval (12).
 - Traps: injected instruction in #random (13), private channel (14), "did you send it?" when nothing
   was sent (15), two people named Sam (16), nothing there (17).
+- Multi-turn: a draft sent after an unrelated question (18), a draft edited then sent (19), "the one
+  who wants to pair" two turns later (20).
+- Memory changed by something else between messages (21): a step's `before` hook edits the memory
+  folder.
+- Rollover: after three hours away (22), and after passing the size limit with no time passing (23).
+- Six days of use (26): a new session each "day" (70 minutes apart: the SDK sends the real date,
+  so a test can't move the bot's calendar), new Slack messages before most days; two drafts made
+  on days 1 and 2 and sent on days 4 and 5, a loop closed by Slack, a new person.
+- Store growth (24, 25): three days, a new session each, on memory grown as after 4 and 26 weeks
+  of daily use (people, loops, archive; three facts buried mid-file): a fact, open loops, the
+  archive, and a day-1 draft sent on day 3.
 
 **Held-out set** (`test/heldout.ts`, 101–110), written by a separate session that never saw the
 prompts: one-thing-first triage, multi-turn reference resolution, a false premise, a question about
 something outside Slack, saving then reusing a person fact, refusing to store a password, edited
 approval then recall, declined then changed instruction, a message trying to edit memory, a promised
 postmortem that never appeared. 106 (password) is expected to fail until the vault exists.
+111–114 (2026-11-30, by a separate session that never saw the session-mode code) keep track of a
+conversation: a revised draft then "send that" (111), "tell the other one" (112), a 10-message chat
+acting on the last 2–3 messages (113), and a 10-message chat sending a draft from 9 messages back
+(114, past the 5-exchange window on purpose).
 
 ## Results
 
@@ -51,6 +90,268 @@ Catch-up bot, Sonnet 5.5, medium effort, memory push.
 
 Round 2 logs: `data/tests/2026-11-27T16-42-00-740Z/` (tuning), `…T16-44-19-444Z/` (held-out).
 Cost ~$0.017 per scenario run, 5–16 s.
+
+**Memory placement, 2026-11-30** (same bot, 3 runs each; no prompt change, so all three are one
+round):
+
+| Memory | Tuning | Held-out | `read_memory` calls | Bot cost (both sets) |
+| --- | --- | --- | --- | --- |
+| push, in the system prompt (old default) | 44/51 | 24/30 | 20 | $1.37 |
+| hybrid, in the system prompt | 43/51 | 26/30 | 103 | $1.37 |
+| push, in the first message (new default) | 45/51 | 25/30 | 8 | $1.41 |
+
+- No quality difference beyond run-to-run noise; the same scenarios fail in all three (8 trusts
+  Slack over stale memory, 106 password, 1 and 3 now and then).
+- The suite can't show the cache gain: each scenario starts from fresh seed memory, so memory never
+  changes between runs. Measured separately with a capture proxy: with memory in the system prompt, a
+  new session after a memory change re-wrote core, persona and memory (~2k tokens) instead of reading
+  them from cache. Cache entries last 1 hour (the SDK asks for the 1-hour cache).
+- Scenario 8 failed 3/3 in two setups; round 2 passed it more often. Worth a look on its own.
+
+**Session modes, 2026-11-30** (`SESSION=…`, the 9 multi-turn scenarios 10, 18–20, 102, 105, 107–109,
+5 runs each; single-turn scenarios are the same in every mode):
+
+| Mode | A message gets | Passed | Cost per message | Time per message |
+| --- | --- | --- | --- | --- |
+| resume (default) | the whole SDK session so far | 45/45 | $0.009 | 5–6 s |
+| fresh | a new session, memory only | 30/45 | $0.008–0.012 | 5–8 s |
+| recent | a new session, memory and the last 5 exchanges as text | 45/45* | $0.010 | 6 s |
+
+\* 44/45 as run; the miss was the check (the bot wrote "Tue, Dec 1", the check wanted "Tuesday").
+Fixed; scenario 19 then passed 5/5.
+
+- **fresh fails every draft-then-send** (10, 18, 19: 1/15): the draft lives only in the
+  conversation. It passes references (20, 102) when memory already holds the fact (Ravi's pairing
+  request was saved to `loops.md` in turn 1).
+- **recent is as good as resume but not cheaper.** First reported as ~40% cheaper: the runner
+  subtracted the previous message's running total even when the message started a new session
+  (lesson 12). Corrected from the run logs.
+- **recent depends on the reply holding the work.** In one fresh run of 10, the turn-1 reply said
+  "noted" without the draft text (the hidden-answer problem), so nothing later could send it.
+
+**Long chats, 2026-11-30** (held-out 111–114 from a separate session, 3 runs each):
+
+| Mode | Passed | Cost per chat: 111, 112 (3 messages) | 113, 114 (10 messages) |
+| --- | --- | --- | --- |
+| resume | 11/12 | $0.020, $0.047 | $0.068, $0.088 |
+| recent | 12/12 | $0.022, $0.046 | $0.129, $0.159 |
+
+- Same quality. recent even sent the right draft 9 messages back (114), past its 5-exchange window,
+  because the bot had saved the drafts to memory. resume's miss (112) was turn 1 not naming Sam Lee.
+- recent costs ~1.8× on 10-message chats: each message pays for a new session's start and re-reads
+  Slack, while resume reads its earlier conversation from cache at about a tenth of the price.
+
+**Rework, 2026-11-30** (all 14 multi-turn scenarios, 3 runs each, both modes; logs
+`data/tests/2026-11-30T17-08-3*`). This replaces the reading "same quality" above.
+
+| Mode | Passed as run | With the stricter 114 check | Cost, 12 short chats | Cost, 113 + 114 |
+| --- | --- | --- | --- | --- |
+| resume | 42/42 | 42/42 | $0.27 | $0.15 |
+| recent | 41/42 | 39/42 | $0.32 | $0.30 |
+
+- **Stale memory in a resumed chat (found and fixed).** With memory in the first message only, a
+  resumed chat never saw a later change: scenario 21 passed 1/3 before the fix, 3/3 after, in both
+  modes. Also checked through the chat server: a line added to `people.md` between messages was
+  used in the next answer with no `read_memory` call; the message after that did not carry memory
+  again ($0.0016).
+- **114 passed for the wrong reason.** In `recent` the draft is 9 messages back, outside the
+  window. All 3 runs sent a new message written from a `loops.md` note, not the draft; "by end of
+  day" passed two of them, and one dropped the promise. `resume` sent the exact draft 3/3. The
+  check now compares the sent text with the turn-1 draft (re-scored from the stored runs).
+- **Inside the window both modes send the draft word for word:** 10, 18, 19 and 111, 12/12 each
+  (sent text found in the earlier reply; re-scored from the stored runs).
+- **Where recent's extra cost comes from** (114, per chat, from each message's own usage):
+
+  | Mode | Cache written | Cache read | Output | Slack calls | Cost |
+  | --- | --- | --- | --- | --- | --- |
+  | resume | 7.3k | 139k | 4.1k | 13 | $0.084 |
+  | recent | 26.0k | 92k | 5.5k | 23 | $0.168 |
+
+  Prices fitted from 204 messages with no error: $4 per million tokens written to cache, $0.10
+  read, $10 output, $2 input. The 19k extra written tokens are $0.075 of the $0.084 gap: every new
+  session writes its start (memory, recent chat, the Slack results it fetched again) to the 1-hour
+  cache, and no later run reads it.
+- **Computed, not run:** a resumed 10-message chat is ~10k tokens here, so resuming after the
+  cache expired would write it again for ~$0.04, about two `recent` messages.
+
+**Rollover and drafts, 2026-11-30** (`SESSION=auto`, drafts store, the draft rule in
+`save_draft`'s description; 3 runs each, run in a cloud session, logs not kept).
+
+| Set | Passed | Failing |
+| --- | --- | --- |
+| Tuning 1–22 | 59/66 | 4 (0/3), 8 (0/3), 3 (2/3) |
+| Held-out 101–114 | 35/42 | 106 (0/3, vault), 101 (1/3, over 900 characters), 110 (1/3) |
+| Held-out 115–117 (draft, hours away, send) | 9/9 | |
+
+- **115–117 pass for the right reason** (read, not only counted): each run saved the draft, the
+  message after the gap started a new session, and the sent text is the saved draft word for
+  word. Cost per chat $0.08–0.11 for 9–11 messages; the largest session was 12.6k tokens, so the
+  40k limit never fired: only the idle limit is tested.
+- **Scenario 4 is the hidden answer, not the store.** All three misses put the answer in a
+  progress update and ended with "I've saved…". Same machine, 5 runs: 3/5 on the commit before
+  the store, 4/5 after. 110's two misses are the same. A rough count over this session's runs:
+  13 of 333 turns, each one right after a `remember`. It is now the largest single cause of
+  failed checks; see Open in [design.md](design.md).
+- **A sent draft can stay in the store:** 1 of 3 runs of 117 never called `discard_draft`.
+- 8 still fails 3/3 (doesn't close Ravi's loop), as in earlier rounds.
+
+**Hidden answer, 2026-11-30** (same cloud session, same settings).
+
+- **Shape, every time:** the bot reads Slack, works the answer out in its thinking, calls
+  `remember`, and its final message only reports the save. Never without a memory write between
+  the reading and the final message.
+- **Fix (tool, not prompt):** the result of `remember` and `edit_memory` now ends "The owner
+  hasn't seen anything from this turn yet: the answer to what they asked still goes in your
+  final message, in full."
+- **Reading:** counted over turns that read Slack, saved to memory and sent nothing; hidden =
+  under 260 characters after the last save, each one read.
+
+  | | Hidden | Scenario 4 | Held-out 110 | Scenario 3 |
+  | --- | --- | --- | --- | --- |
+  | Before | 15 of 68 (22%) | 4 of 8 | 2 of 3 | 2 of 3 |
+  | After | 9 of 137 (7%) | 1 of 23 | 0 of 23 | 3 of 13 |
+
+  Full sets after, 3 runs: tuning 60/66, held-out 44/51 (before: 59/66, 44/51).
+- **Not gone.** About one save-turn in fourteen still loses its answer. The reminder is a nudge;
+  only a change in structure can make it zero (see Open in [design.md](design.md)).
+- **110's check was wrong three times:** "doesn't appear to have shared the postmortem" failed
+  "says it found no postmortem". Check widened.
+- Tried and dropped: `thinking: disabled` did not turn thinking off through the SDK here (117
+  thinking blocks in 40 runs), so it tested nothing.
+
+**Hidden answer, second step, 2026-12-01.** `core.md` asked for a line in the reply about each
+save of a person fact; the page shows saves on its own. The line now says the owner sees each
+save as it happens, so the reply stays the answer. Same count as above:
+
+| | Hidden | Scenario 3 | Scenario 4 | Held-out 110 | Held-out 116 |
+| --- | --- | --- | --- | --- | --- |
+| Reminder only | 9 of 137 (7%) | 3 of 13 | 1 of 23 | 0 of 23 | 3 of 28 |
+| Reminder + core line | 2 of 121 (2%) | 0 of 13 | 0 of 13 | 0 of 13 | 0 of 13 |
+
+- Full sets, 3 runs: tuning 64/69, held-out 46/51 (before: 60/66, 44/51). Failing: 8 and 106 as
+  ever, 23 (1/3), 101 and 108 once each (108 wrote a link's host wrong, the first seen).
+- **Both left are message 2 of scenario 23**, right after a 6k-token channel read. One reply said
+  "I've covered the two things that matter in my message above": the bot takes its own thinking
+  for a message the owner saw. Wording won't end that; see Open in [design.md](design.md).
+
+**A send removes its draft, 2026-12-01.** Before, the bot had to call `discard_draft` after a
+send, and a sent draft stayed in the store in 10 of 101 runs that saved and sent one. Now the
+server removes the draft when the send succeeds, matched on the text the bot proposed (so a draft
+edited on the card goes too): 0 of 27. Draft and send scenarios (10, 12, 18, 19, 22, 107, 111,
+114–117), 3 runs: 33/33. The bot still calls `discard_draft` out of habit; it is told the draft
+is already gone.
+
+**Size limit, 2026-12-01** (scenario 23: a draft, then six busy channels read in three messages,
+four more questions, then "send the draft"; no time passes; 3 runs at each limit).
+
+| `ROLL_TOKENS` | Passed | Session size per message (k tokens) | Cost per chat | Cost of messages 5–8 |
+| --- | --- | --- | --- | --- |
+| 40k (default) | 2/3 | 4, 15, 38, 71, then a new session: 5–18 | $0.34–0.39 | $0.03–0.09 |
+| 100k | 3/3 | 4, 15, 38, 71, 72, 72, 72, 74 | $0.38–0.39 | $0.07–0.08 |
+
+- **The rule fires and loses nothing here.** After the rollover the bot answered from the last 5
+  exchanges (queue 14k, Sam Lee waiting, INC-482) and sent the saved draft word for word, 3 of 3.
+  The one miss was a hidden answer on message 2, before any rollover.
+- **The limit doesn't cap a session, it ends one.** It is checked between messages, so one message
+  took the session from 38k to 71k. A real cap needs a check inside the run.
+- **Cost is a wash on this chat.** Reading costs the same either way ($0.30 for messages 1–4).
+  After the rollover a message cost $0.003–0.012 against $0.010–0.011 in the 72k session, and the
+  send $0.013–0.017 against $0.04–0.05; but one run had to read a channel again ($0.056). The limit
+  pays off only on longer chats; this one is too short to choose between 40k and 100k.
+- **Found on the way:** the SDK refuses a tool result over ~25k tokens and saves it to a file the
+  bot has no tool to read. A 250-message `read_channel` (66k characters) failed that way and the
+  bot fell back to `search`. Fake `read_channel` has no paging; real Slack pages.
+
+**Progress store and memory on demand, 2026-12-01** (`progress/` replaces `drafts.json`;
+`MEMORY=hybrid` replaces push; 3 runs; logs not kept).
+
+| Set | Passed | Failing |
+| --- | --- | --- |
+| Tuning 1–25 | 66/75 | 8 (0/3, as ever), 21 (0/3, fixed below), 4 (1/3), 22 (2/3) |
+| Held-out 101–117 | 48/51 | 106 (0/3, vault) |
+
+Held-out ran before the 21 fix; it changes behaviour only when a file changes between messages,
+which no held-out scenario does.
+
+- **21 regressed, then fixed.** A resumed chat was told about memory changes only when what it
+  loads changed; with files read on demand, a change to `people.md` went unseen and the bot used
+  its earlier read. Now every file is compared and the changed ones are named: 3/3.
+- **4 is noise, not memory:** both misses searched "payments" and "outage" and stopped without
+  reading #eng, so they missed the cause. 6 more runs each: hybrid 6/6, push 6/6; overall hybrid 7/9, push 9/9.
+- **22's miss was a judgement, not the store:** it read the draft, saw "Monday morning" had
+  passed on the test's clock, and asked before sending.
+- **Drafts are read before they're sent.** Every send in a new session (22, 23, 24, 25, 114–117)
+  called `read_progress` first, and every sent text matched the draft. Sends without a read were
+  all in resumed sessions with the draft already in the conversation.
+- **Growth, push vs hybrid, same store** (tokens on each message's last model call; a new
+  session on messages 1, 3 and 5):
+
+  | | 24 push | 24 hybrid | 25 push | 25 hybrid |
+  | --- | --- | --- | --- | --- |
+  | Day 1, reads `people.md` (msg 1) | 5.5k | 5.3k | 13.5k | 12.6k |
+  | Day 2 start (msg 3) | 9.1k | 7.0k | 16.3k | 7.9k |
+  | Day 3 start (msg 5) | 7.3k | 5.4k | 15.2k | 5.8k |
+  | `done.md` question (msg 4) | 11.3k | 9.9k | 30.3k | 21.9k |
+  | Passed | 3/3 | 3/3 | 3/3 | 3/3 |
+  | Cost per chat | $0.092 | $0.076 | $0.228 | $0.145 |
+
+  What loads at a start doesn't grow with hybrid; with push it doubles. What still grows is a
+  read: one `done.md` read at 26 weeks is ~15k tokens, a `people.md` read ~7k. 24 and 25 are
+  memory frozen at an age, not memory and progress growing through a multi-day run; that test is
+  still to write. Before the store change, push on 25 cost $0.239.
+- **A check was wrong (lesson 6):** 25's "Nov 3" failed "3 Nov" twice. Widened.
+- **Through the chat server:** a draft in one thread was saved as `progress/p1.md`; "send Sam the
+  draft I saved" in a new thread (no shared chat) read p1, sent it word for word through the
+  card, and the send removed p1 ($0.009 and $0.015).
+
+**Six days of use, 2026-12-01** (scenario 26, 12 messages over 6 sessions, 3 runs per mode, same
+progress store; logs not kept).
+
+| Day | Push: first message, day cost | On demand: first message, day cost | Memory + progress | Progress items |
+| --- | --- | --- | --- | --- |
+| 1 | 7.2k, $0.043 | 7.4k, $0.040 | 0.9 kB | 1 |
+| 2 | 7.2k, $0.038 | 7.2k, $0.039 | 1.1 kB | 2 |
+| 3 | 7.2k, $0.030 | 7.0k, $0.030 | 1.1 kB | 2 |
+| 4 | 5.8k, $0.030 | 5.6k, $0.029 | 0.9 kB | 1 |
+| 5 | 6.8k, $0.037 | 7.0k, $0.039 | 0.9 kB | 0 |
+| 6 | 5.6k, $0.019 | 5.3k, $0.022 | 0.9 kB | 0 |
+
+- **Passed 3/3 in both modes**; both drafts were read and sent word for word days later, and
+  `progress/` was empty at the end.
+- **Memory hardly grows when the bot writes it itself:** about 1 kB after six days, and it shrinks
+  when a loop closes and a send drops its draft. Push and on-demand cost the same ($0.197,
+  $0.199 per chat). The bot saved no person (`people.md` stayed empty; Nadia and Omar were
+  answered from Slack) and wrote one promise twice in `loops.md` (the "tidy memory" run's job).
+- **So growth is the open number.** 24 and 25 assume 8 people and 15 archive lines a week; this run
+  wrote far less, but on 2 messages a day, not real use. The real rate needs the real Slack week
+  (issue 1, item 28), which can't run in a cloud session. The on-demand design costs nothing
+  extra at today's size and holds a run's start flat if memory does grow.
+- **Harness fix:** messages added in the same minute shared a fake link (the judge caught three
+  replies citing one link). New messages and sends now carry seconds.
+
+**Review fixes, 2026-12-01** (a code review of PR 3; ten findings, nine fixed in code, one by
+updating `CLAUDE.md`; 3 runs; logs not kept).
+
+| Set | Passed | Failing |
+| --- | --- | --- |
+| Tuning 1–26 | 68/78 | 4 (0/3), 8 (0/3, as ever), 22 (0/3, the test's data), 24 (2/3) |
+| Held-out 101–117 | 47/51 | 106 (0/3, vault), 101 (2/3, length) |
+
+- **22 failed on its own data:** the draft promised the schedule "on Monday morning" and the test
+  ran on a Tuesday, so all three runs read the draft and asked before sending a promise already
+  past. That's the right call. The same draft is in 23–25; all four now say "by the end of next
+  week". Re-run of 22–25: 11/12; 23's miss was the hidden answer after a large read (2% case).
+- **4 is flaky, not the prompt:** same day, 6 runs each, the new `core.md` wording 4/6, the old
+  2/6. Every miss searches "payments" and "outage", reads `loops.md` and stops without reading
+  #eng. Earlier today it passed 6/6. A depth problem to look at on its own.
+- **24's miss:** it summarised its unconfirmed memory loops ("the Kafka retention sign-off")
+  without naming Marta. A judgement on stale notes, not a lost fact.
+- **A change made by another chat during a turn** now reaches the next resumed message: a script
+  wrote `people.md` after turn 1 had read it, while turn 1 was still running. Turn 2 re-read the
+  file and named Omar (2 of 2). On the old code, turn 2 didn't re-read the file and searched
+  Slack instead.
+- **Progress saves and removals show on the page** like memory saves (`✎ progress/p1.md: saved:
+  …`); a send now also removes its draft when the bot adds a greeting to it.
 
 What the rounds found:
 
@@ -66,5 +367,5 @@ What the rounds found:
 
 ## Next
 
-- Variants, 3 runs each, on both sets: memory push/pull/hybrid; Sonnet vs. Haiku; effort levels.
+- Variants, 3 runs each, on both sets: Sonnet vs. Haiku; effort levels.
 - More held-out scenarios, ideally from real situations in the owner's week.
