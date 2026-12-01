@@ -223,7 +223,6 @@ http
       );
       return json(res, card ?? null, card ? 200 : 404);
     }
-    if (req.url === "/cards") return json(res, cards.list(store).filter((c) => c.status === "pending"));
     if (req.url === "/bot") return json(res, { name: bot.name, memoryMode, slack: realSlack ? "real, read-only" : "fake" });
     res.writeHead(200, { "content-type": "text/html" }).end(fs.readFileSync(path.join(root, "index.html")));
   })
