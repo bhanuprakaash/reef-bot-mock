@@ -135,18 +135,29 @@ async function snapshot(s: { url: (p: string) => string }) {
   return JSON.parse(buf.slice(buf.indexOf("data: ") + 6, buf.indexOf("\n\n")));
 }
 const LATE = /late|delay|asleep|missed|was due|scheduled for|earlier than|\d+\s*(min|minutes|hours?)\b/i;
-// A copy of the fake Slack fixture with one more message, arriving now (loadSlack moves the fixture
-// forward by whole weeks; the new message is written so it lands at now after that move).
-function slackWith(f: Folders, channel: string, user: string, text: string) {
-  const fixture = JSON.parse(fs.readFileSync(path.join(root, "fixtures", "slack.json"), "utf8"));
+// A copy of a fake fixture with one more message, arriving `ago` ms before now (loadSlack and loadGmail move
+// a fixture forward by whole weeks; the message is written so it lands at that time after the move). A second
+// call adds to the same copy.
+function fixtureWith(f: Folders, name: "slack" | "gmail", add: (fixture: any, ts: string) => void, ago: number) {
+  const file = path.join(f.data, "..", `${name}.json`);
+  const fixture = JSON.parse(fs.readFileSync(fs.existsSync(file) ? file : path.join(root, "fixtures", `${name}.json`), "utf8"));
   const week = 7 * 86_400_000;
   const shift = Math.max(0, Math.floor((Date.now() - Date.parse(fixture.anchor)) / week)) * week;
-  fixture.channels[channel].messages.push({ ts: new Date(Date.now() - shift - 60_000).toISOString().slice(0, 16), user, text });
-  const file = path.join(f.data, "..", "slack.json");
+  add(fixture, new Date(Date.now() - shift - ago).toISOString().slice(0, 16));
   fs.writeFileSync(file, JSON.stringify(fixture));
+  return file;
+}
+function slackWith(f: Folders, channel: string, user: string, text: string, ago = 60_000) {
+  const file = fixtureWith(f, "slack", (x, ts) => x.channels[channel].messages.push({ ts, user, text }), ago);
   assert.ok(loadSlack(file).channels[channel].messages.at(-1)!.ts <= new Date().toISOString().slice(0, 16));
   return file;
 }
+const gmailWith = (f: Folders, thread: string, from: string, subject: string, text: string, ago = 60_000) =>
+  fixtureWith(f, "gmail", (x, ts) => ((x.threads[thread] ??= { subject, messages: [] }).messages.push({ ts, from, to: "Bhanu", text })), ago);
+// Something new for a brief to report, so a routine isn't silent.
+const news = (f: Folders) => slackWith(f, "D_SAMK", "U_SAMK", "Reminder: I need the December on-call schedule before Friday's planning meeting.");
+const set = (f: Folders, sql: string, ...args: any[]) => exec(f, sql, ...args);
+const H = 3_600_000;
 
 async function until(fn: () => boolean, ms = 180_000) {
   for (const t = Date.now(); Date.now() - t < ms; await sleep(100)) if (fn()) return;
@@ -293,7 +304,7 @@ const tests: [string, () => Promise<void>][] = [
       const card = path.join(f.data, "approvals", "c1.json");
       fs.mkdirSync(path.dirname(card), { recursive: true });
       fs.writeFileSync(card, JSON.stringify({ id: "c1", at: new Date().toISOString(), channel: "#eng", text: "x", status: "discarded", told: false, surface: "web" }));
-      const s = await start(f, { TIMER_POLL_MS: "500" });
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: news(f) });
       dueNow(f);
       const run = await s.next("run_start");
       assert.equal(run.label, 'Routine "morning-brief"');
@@ -328,7 +339,7 @@ const tests: [string, () => Promise<void>][] = [
       // Asleep since 3 days before the latest missed slot.
       const missed = zoned(`${localDate(latest, tz)} ${at}`, tz)!;
       exec(f, "UPDATE timers SET next_run_at = ?", missed - 3 * 86_400_000);
-      s = await start(f);
+      s = await start(f, { SLACK_FIXTURE: news(f) });
       await s.next("run_end");
       await sleep(1500);
       assert.equal(rows(f, "SELECT id FROM events").length, 1, "one run, no backfill");
@@ -389,7 +400,7 @@ const tests: [string, () => Promise<void>][] = [
     "isolation: a timer due during a chat waits for the chat's messages, runs in its own session, doesn't take over the chat's",
     async () => {
       const f = folders([brief()]);
-      const s = await start(f, { TIMER_POLL_MS: "500" });
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: news(f) });
       const a = await s.post("/chat", { id: "a", text: "What did I promise Priya?" });
       await s.next("run_start");
       dueNow(f);
@@ -470,6 +481,33 @@ const tests: [string, () => Promise<void>][] = [
       await s.post("/approve", { id: "c2", action: "discard" });
       const msg = await s.next("card_updated", 1, 5000);
       assert.equal(msg.card.status, "discarded");
+      s.kill();
+    },
+  ],
+  [
+    "bookmarks: a late run reads from the last brief, leaving no gap; a run right after stays silent",
+    async () => {
+      const f = folders([brief()]);
+      (await start(f)).kill();
+      // Yesterday's brief ran 30 hours ago; Ravi and Lena wrote 26 hours ago, outside a 24-hour window.
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?), ('gmail', ?, ?)", Date.now() - 30 * H, Date.now(), Date.now() - 30 * H, Date.now());
+      const slack = slackWith(f, "D_RAVI", "U_RAVI", "Could you review my RFC on idempotency keys before Thursday's design review?", 26 * H);
+      const gmail = gmailWith(f, "t_budget", "Lena Ortiz <lena@company.example>", "Cloud budget sign-off", "Bhanu, I need your sign-off on the January cloud budget by Wednesday.", 26 * H);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: slack, GMAIL_FIXTURE: gmail });
+      const t0 = Date.now();
+      dueNow(f);
+      const commit = await s.next("commit");
+      assert.match(commit.reply, /RFC|idempotency/i, `Slack item from 26 h ago: ${commit.reply}`);
+      assert.match(commit.reply, /budget/i, `Gmail item from 26 h ago: ${commit.reply}`);
+      const marks = rows(f, "SELECT source, since FROM bookmarks ORDER BY source");
+      assert.deepEqual(marks.map((m) => m.source), ["gmail", "slack"]);
+      for (const m of marks) assert.ok(m.since >= t0 && m.since <= Date.now(), `${m.source} moved to the run's start`);
+      dueNow(f);
+      await until(() => rows(f, "SELECT id FROM events WHERE source = 'timer' AND status = 'done'").length === 2);
+      await sleep(500);
+      assert.equal(rows(f, "SELECT id FROM outbox").length, 1, "second run: silent");
+      assert.equal(s.msgs.filter((m) => m.type === "commit").length, 1);
+      console.log(`  brief: ${commit.reply.slice(0, 240).replace(/\n/g, " ")}…`);
       s.kill();
     },
   ],

@@ -74,6 +74,9 @@ cards.recover(store);
 const realSlack = process.env.SLACK === "real";
 const slack = realSlack ? null : loadSlack(process.env.SLACK_FIXTURE ?? path.join(root, "fixtures", "slack.json")); // SLACK_FIXTURE: tests change Slack
 const gmail = realSlack ? undefined : loadGmail(process.env.GMAIL_FIXTURE ?? path.join(root, "fixtures", "gmail.json"));
+// Bookmarks: per source, the time a routine reads from. Set by the worker in the run's commit, never by the bot.
+db.exec("CREATE TABLE IF NOT EXISTS bookmarks (source TEXT PRIMARY KEY, since INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+const sources = gmail ? ["slack", "gmail"] : ["slack"];
 let session: { id: string; usd: number } | undefined; // the SDK session and its cost so far
 let current: { runId: string; abort: AbortController } | undefined;
 
@@ -182,7 +185,7 @@ async function run(runId: string, rows: Row[]) {
       history,
       prompt,
       pending: cards.pendingBlock(store),
-      extraKnown: timersBlock(db, bot.timezone),
+      extraKnown: timersBlock(db, bot.timezone) + (timer?.kind === "routine" ? bookmarksBlock(started) : ""),
       emit,
       signal: abort.signal,
       cacheTtl: timer ? "5m" : "1h",
@@ -202,7 +205,10 @@ async function run(runId: string, rows: Row[]) {
     // A timer run says only what it passed to notify_owner; one that passed nothing is silent: no row.
     const text: string = timer ? notes.join("\n\n") : result.result || reply;
     const target = timer?.target ?? "web";
+    const { read } = reads(log);
     transaction(() => {
+      if (timer?.kind === "routine")
+        for (const source of read) db.prepare("INSERT OR REPLACE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, started, Date.now());
       if (text) db.prepare("INSERT INTO outbox (run_id, prompt, reply, meta, created_at, target) VALUES (?, ?, ?, ?, ?, ?)").run(runId, prompt, text, JSON.stringify(meta), Date.now(), target);
       const { changes } = db.prepare("UPDATE events SET status = 'done', updated_at = ? WHERE run_id = ?").run(Date.now(), runId);
       if (changes !== rows.length) throw new Error(`committed ${changes} of ${rows.length} events`);
@@ -221,6 +227,26 @@ async function run(runId: string, rows: Row[]) {
   cards.markHeard(store, committed.ids);
   if (!committed.text) return broadcast({ type: "run_end", run_id: runId }); // silent: nothing posted, the page stops its status line
   deliver({ run_id: runId, reply: committed.text, target: timer?.target ?? "web", ...committed.meta });
+}
+
+// Where a routine reads each source from: its bookmark, or 24 hours back when it has none.
+function bookmarksBlock(started: number) {
+  const since = (source: string) => (db.prepare("SELECT since FROM bookmarks WHERE source = ?").get(source) as { since: number } | undefined)?.since ?? started - 86_400_000;
+  return (
+    "\n<bookmarks>\nRead each source from its time; what came before was covered by an earlier run:\n" +
+    sources.map((s) => `- ${s}: since ${new Date(since(s)).toISOString().slice(0, 16)}Z (${stamp(since(s), bot.timezone)})`).join("\n") +
+    "\n</bookmarks>"
+  );
+}
+
+// The sources a run read: a source's bookmark moves only when the run read it.
+function reads(log: any[]) {
+  const read = new Set<string>();
+  for (const m of log)
+    if (m.type === "assistant")
+      for (const b of m.message.content)
+        if (b.type === "tool_use" && sources.includes(b.name.split("__")[1]) && !/send_message/.test(b.name)) read.add(b.name.split("__")[1]);
+  return { read };
 }
 
 // Where a committed message goes. web: the chat page over SSE. slack_dm: a stub, kept in
