@@ -107,7 +107,31 @@ session lasts only for a burst of it.
   Rolling over only after an hour idle avoids it: by then the cache is gone either way.
 - **Not measured:** real Slack-sized results against the 40k limit, a chat that crosses midnight
   (the system prompt carries the date), `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` for runs nobody resumes.
-- **Next:** approvals as events (group 2).
+- **Approvals are events: the click sends, not the run** (2026-12-01, group 2; replaces a card
+  that held the run open in `canUseTool` and lived only in memory). `send_message` shows a card and
+  returns "not sent yet"; the run ends. The card is a record in `data/approvals/<tool_use_id>.json`
+  (`src/approvals.ts`), owned by the server: the bot's tools can't read or change it. Send, Edit or
+  Discard on the card runs the send in our code, with no model call and no session resume.
+  - **Why not resume the paused session** (the always-on post's deferred tool call, a PreToolUse
+    `defer` hook): an answer days later would resume a session the 60-minute rule has already
+    left, while other messages start new sessions; `defer` is ignored when the model makes parallel
+    tool calls; and a resume costs a model call that only says "sent". Kept for coding jobs, where
+    one job owns its session.
+  - **At most once:** the record says "answered" before the post and "sent" after it; a second
+    click returns the record and posts nothing. A server that stops between the two leaves the
+    record "answered"; on start it becomes "may have been sent, check Slack" and is never re-sent
+    (Slack has no idempotency key; issue 1: "unclear result → maybe posted").
+  - **No expiry by time.** A card is stale when the `progress/` draft it was made from changed or
+    was dropped after it was shown: the click sends nothing and the card says "Stale — redraft?".
+    A newer card for the same channel and thread replaces an older pending one. Whether a thread
+    moved on, or the owner already answered in Slack, needs a fresh read: group 5.
+  - **What the bot sees:** pending cards as lines after the `progress/` index ("don't propose these
+    again"), so a new session days later knows. How a card ended reaches the next message,
+    whichever session it runs in, as `[Update: Bhanu edited and sent your message to #eng: "…"]`
+    before the owner's text; the chat history keeps that line. Records, not threads: the page
+    starts a new thread on each load, and a bot has one owner.
+  - **Not covered:** fake Slack is reloaded from the fixture on restart, so a send before a restart
+    is gone from it and the bot doubts the "sent" update. Real Slack keeps it.
 
 Cost notes: `total_cost_usd` is the chat's running total, so a reply's cost is the difference.
 Caching across runs: the SDK caches tools and the system prompt for 1 hour, so a new session within
@@ -195,7 +219,6 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
   is left follows a large read. To end it: memory writes move to a silent pass after the reply
   (OpenClaw, Letta, mem0 do this), at one more model call per message. A Slack brief posts only
   the final message, so decide before routines.
-- Send / Edit / Discard buttons on a draft, carrying its `progress/` id (with approvals as events).
   Not planned: a chat-history search tool; no test has needed it.
 - Memory writes, what others do (2026-12-01): either in the turn with the save shown as a notice
   in the UI, so the reply needn't mention it (ChatGPT, Claude Code, Anthropic's memory tool), or
