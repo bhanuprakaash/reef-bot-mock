@@ -218,6 +218,14 @@ export function progressBlock(dir: string) {
     : "";
 }
 
+// Every memory and progress file with its contents, keyed by its path in the memory folder.
+export const memoryFiles = (dir: string): Record<string, string> =>
+  Object.fromEntries(
+    [...fs.readdirSync(dir).filter((f) => f.endsWith(".md")), ...progressIds(dir).map((id) => `progress/${id}.md`)]
+      .sort()
+      .map((f) => [f, fs.readFileSync(path.join(dir, f), "utf8")]),
+  );
+
 // A new bot's memory: one file per kind, each with its description line.
 const starter: Record<string, string> = {
   "me.md": "# Me: who the owner is and how they like things\n",

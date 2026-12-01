@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { query, type PermissionResult } from "@anthropic-ai/claude-agent-sdk";
-import { dropSentDraft, findChannel, knownBlock, memoryServer, progressBlock, progressServer, slackServer, type Slack } from "./tools.ts";
+import { dropSentDraft, findChannel, knownBlock, memoryFiles, memoryServer, progressBlock, progressServer, slackServer, type Slack } from "./tools.ts";
 
 export type Bot = { name: string; owner: string; slackUser: string; model: string; effort: string; memoryMode: string };
 export type Emit = (e: Record<string, unknown>) => void;
@@ -58,7 +58,7 @@ export type Exchange = { say: string; reply: string };
 // What we know about each session: the memory it last saw (something else, a routine or another chat,
 // can change memory while it sits idle), when it last ran and how big it was. No record (a restart):
 // start a new session.
-const seen = new Map<string, { memory: string; at: number; tokens: number }>();
+const seen = new Map<string, { files: Record<string, string>; at: number; tokens: number }>();
 
 export type Turn = {
   bot: Bot;
@@ -80,11 +80,13 @@ export async function runTurn(t: Turn) {
   const log: any[] = [];
   let sessionId = t.sessionId;
   const real = t.slack === null;
-  const loaded = () => knownBlock(t.memoryDir, t.memoryMode) + progressBlock(t.memoryDir);
-  const memory = loaded();
+  const memory = knownBlock(t.memoryDir, t.memoryMode) + progressBlock(t.memoryDir);
   const inMessage = memoryAt === "message";
   const now = t.at ?? Date.now();
   const last = t.sessionId ? seen.get(t.sessionId) : undefined;
+  // Every file, not only what <known> shows: a file read on demand can change too (scenario 21).
+  const files = memoryFiles(t.memoryDir);
+  const changed = [...new Set([...Object.keys(files), ...Object.keys(last?.files ?? {})])].filter((f) => files[f] !== last?.files[f]).sort();
   const live =
     sessionMode === "resume" || (sessionMode === "auto" && !!last && now - last.at < idleLimit && last.tokens < sizeLimit);
   const resume = live ? t.sessionId : undefined;
@@ -99,8 +101,8 @@ export async function runTurn(t: Turn) {
     ? ""
     : !resume
       ? `<known>\n${memory}\n</known>\n\n`
-      : last?.memory !== memory
-        ? `<known>\nMemory changed since you last saw it. This copy replaces the earlier one:\n${memory}\n</known>\n\n`
+      : changed.length
+        ? `<known>\nChanged since you last saw them: ${changed.join(", ")}. This copy replaces the earlier one; read a changed file again before relying on what you read before:\n${memory}\n</known>\n\n`
         : "";
   const proposed = new Map<string, string>(); // send's tool call id -> the text the bot proposed
   const run = query({
@@ -167,6 +169,6 @@ export async function runTurn(t: Turn) {
     if (m.type === "result") result = m;
   }
   // After the turn, so the bot's own saves (already in the session as tool calls) aren't sent again.
-  if (sessionId) seen.set(sessionId, { memory: loaded(), at: now, tokens });
+  if (sessionId) seen.set(sessionId, { files: memoryFiles(t.memoryDir), at: now, tokens });
   return { sessionId, log, result, rolled: !!t.sessionId && !resume, tokens };
 }
