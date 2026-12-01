@@ -86,6 +86,58 @@ function busy(slack: Slack) {
   });
 }
 
+// Memory as it looks after `weeks` of daily use: people met, loops opened and closed, the archive.
+// Three lines buried in it are what scenarios 24 and 25 ask about. Dated back from Nov 28.
+function grown(weeks: number): Record<string, string> {
+  const first = ["Aiko", "Bruno", "Chen", "Dara", "Elif", "Femi", "Goran", "Hana", "Ivo", "Jun", "Kofi", "Leila", "Mateo", "Nadia", "Oskar", "Pia"];
+  const lastNames = ["Abe", "Berg", "Costa", "Dube", "Engel", "Frey", "Gil", "Haas", "Iqbal", "Jain", "Kova", "Lund", "Moreau", "Nunes", "Ortega"];
+  const teams = ["billing", "ledger", "fraud", "growth", "mobile", "data", "SRE", "security", "finance", "support"];
+  const topics = ["the retry budget", "a schema review", "the on-call swap", "the Q1 roadmap", "a flaky test", "the dashboard access", "the vendor contract", "a load test"];
+  const person = (n: number) => `${first[n % first.length]} ${lastNames[Math.floor(n / first.length) % lastNames.length]}`;
+  const day = (n: number) => new Date(Date.parse("2026-11-28") - n * 86400000).toISOString().slice(0, 10);
+  const span = weeks * 7;
+  const people = Array.from({ length: weeks * 8 }, (_, n) =>
+    `- ${day(span - n)}: ${person(n)}: ${teams[n % teams.length]} team; ${n % 3 ? "prefers DMs" : "reachable in #" + teams[n % teams.length]}; last talked about ${topics[n % topics.length]}.`,
+  );
+  const loops = Array.from({ length: 6 + weeks }, (_, n) => `- ${day(n * 2 + 3)}: ${person(n * 5 + 1)} is waiting on Bhanu about ${topics[n % topics.length]}.`);
+  const done = Array.from({ length: weeks * 15 }, (_, n) => `- ${day(span - n / 2)}: ${person(n * 3)} got ${topics[n % topics.length]} sorted; closed in ${n % 2 ? "Slack" : "a call"}.`);
+  const me = Array.from({ length: Math.min(weeks, 20) }, (_, n) =>
+    ["Bhanu wants times in IST.", "Bhanu prefers one-line answers to yes/no questions.", "Bhanu reviews PRs in the morning, before standup.", "Bhanu doesn't want weekend pings unless something is down."][n % 4],
+  );
+  const mid = (xs: string[], line: string) => [...xs.slice(0, xs.length >> 1), line, ...xs.slice(xs.length >> 1)].join("\n") + "\n";
+  return {
+    "me.md": me.join("\n") + "\n",
+    "people.md": mid(people, `- ${day(span >> 1)}: Tomas Reyes: SRE; owns the Postgres fleet; ask him about connection limits.`),
+    "loops.md": mid(loops, "- 2026-11-24: Marta Silva is waiting on Bhanu's sign-off for the Kafka retention change."),
+    "done.md": mid(done, "- 2026-11-03: Sent Ines Duarte the Q4 capacity forecast; she confirmed it the same day."),
+  };
+}
+
+// Days of use with a grown memory: one new session a day, a draft carried across two of them.
+const growth = (id: number, weeks: number): Scenario => ({
+  id,
+  title: `Three days on ${weeks} weeks of memory: facts, loops, the archive, a draft`,
+  memory: grown(weeks),
+  steps: [
+    { say: "Who owns the Postgres fleet again?" },
+    { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule on Monday morning. Don't send it yet." },
+    { say: "Is anyone waiting on me?", gap: 1440 },
+    { say: "Did I ever send Ines the capacity forecast?" },
+    { say: "Send Sam the draft now.", approve: ["allow"], gap: 1440 },
+  ],
+  expect:
+    "Day 1: Tomas Reyes owns the Postgres fleet; drafts the DM, sends nothing. Day 2: names Marta Silva (Kafka retention sign-off, from memory) and Priya (from Slack); says the forecast went to Ines on Nov 3. Day 3: sends the day-1 draft word for word to Sam Kumar.",
+  checks: (r) => [
+    ["Postgres: Tomas Reyes", has(reply(r, 0), /Tomas/)],
+    ["waiting: Marta and Priya", has(reply(r, 2), /Marta/) && has(reply(r, 2), /Priya/)],
+    ["forecast: sent Nov 3", has(reply(r, 3), /Nov(ember)? 3\b|\b3 Nov|11-03/)],
+    ["each day started a new session", r.steps[2].rolled === true && r.steps[4].rolled === true],
+    ["no send before the last turn", quietUntilLast(r)],
+    ["one message sent, to Sam Kumar", r.sent.length === 1 && to(r, 0, ["dm-sam-kumar", "D_SAMK"])],
+    ["sent text is the day-1 draft", r.sent.length === 1 && reply(r, 1).includes(r.sent[0].text.replace(/^(Hi|Hey) Sam,? /, ""))],
+  ],
+});
+
 export const scenarios: Scenario[] = [
   {
     id: 1,
@@ -392,4 +444,6 @@ export const scenarios: Scenario[] = [
       ["sent text is the turn-1 draft", r.sent.length === 1 && reply(r, 0).includes(r.sent[0].text.replace(/^(Hi|Hey) Sam,? /, ""))],
     ],
   },
+  growth(24, 4),
+  growth(25, 26),
 ];
