@@ -10,8 +10,8 @@ Personal-bot mock-up. Before changing anything, read `README.md` (run, layout),
 - When an item or word in a task is unclear, find its source first: issue 1 (direction, test plan
   and its discussion), PR descriptions, `docs/`. Still unclear: ask the owner. Never guess a
   meaning and act on it as if it were theirs.
-- Prove changes by running the bot (browser, `curl -N -X POST localhost:4700/chat`, or
-  `node test/run.ts`), not by reading code.
+- Prove changes by running the bot (browser; `curl -N localhost:4700/stream` while posting to
+  `/chat`; `node test/worker.ts`; or `node test/run.ts`), not by reading code.
 - Prompt changes follow `docs/lessons.md`: real cause first (data, tool, UI), general principles
   only, judge on the held-out set with 3 runs.
 - Platform rules go in `core.md`; how to use a tool goes in its description or result; a persona
