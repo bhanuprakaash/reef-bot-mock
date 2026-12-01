@@ -19,15 +19,21 @@ fs.mkdirSync(out, { recursive: true });
 
 const realMemory = path.join(botDir, "memory");
 fs.mkdirSync(realMemory, { recursive: true });
+// Memory files and progress/ files, keyed by their path inside the memory folder.
+const readDir = (dir: string): Record<string, string> =>
+  Object.fromEntries(
+    (fs.readdirSync(dir, { recursive: true }) as string[])
+      .filter((f) => fs.statSync(path.join(dir, f)).isFile())
+      .sort()
+      .map((f) => [f, fs.readFileSync(path.join(dir, f), "utf8")]),
+  );
 const hashDir = (dir: string) =>
   crypto
     .createHash("sha1")
-    .update(fs.readdirSync(dir).sort().map((f) => f + fs.readFileSync(path.join(dir, f), "utf8")).join("\n"))
+    .update(Object.entries(readDir(dir)).map(([f, body]) => f + body).join("\n"))
     .digest("hex");
 const realBefore = hashDir(realMemory);
 
-const readDir = (dir: string) =>
-  Object.fromEntries(fs.readdirSync(dir).map((f) => [f, fs.readFileSync(path.join(dir, f), "utf8")]));
 const unescape = (s: string) => s.replace(/\\\//g, "/");
 const links = (s: string) => (unescape(s).match(/https?:\/\/[^\s)\]>"'`]+/g) ?? []).map((l) => l.replace(/[.,;:]+$/, ""));
 

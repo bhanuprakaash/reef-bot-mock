@@ -146,46 +146,55 @@ export function memoryServer(dir: string, mode: string, emit: Emit) {
   return createSdkMcpServer({ name: "memory", alwaysLoad: true, tools });
 }
 
-// Drafts: messages written for the owner but not sent yet, kept word for word. They live outside the
-// chat because a chat's session ends (see bot.ts); a draft has to outlast it.
-type Draft = { to: string; text: string };
-const draftsFile = (dir: string) => path.join(dir, "drafts.json");
-const loadDrafts = (dir: string): Record<string, Draft> =>
-  fs.existsSync(draftsFile(dir)) ? JSON.parse(fs.readFileSync(draftsFile(dir), "utf8")) : {};
+// Progress: one file per unfinished item (a draft waiting to be sent, a half-done task) in progress/.
+// Each file's first line says what it is. Every run gets that index; a file is read when needed, so a
+// run's start stays the same size however much is waiting. They live outside the chat because a
+// chat's session ends (see bot.ts); unfinished work has to outlast it.
+const progressDir = (dir: string) => path.join(dir, "progress");
+const progressFile = (dir: string, id: string) => path.join(progressDir(dir), `${path.basename(id, ".md")}.md`);
+const progressIds = (dir: string) =>
+  fs.existsSync(progressDir(dir)) ? fs.readdirSync(progressDir(dir)).filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3)).sort() : [];
+const readProgress = (dir: string, id: string) => {
+  const [first, ...rest] = fs.readFileSync(progressFile(dir, id), "utf8").split("\n");
+  return { about: first.replace(/^#\s*/, ""), text: rest.join("\n").trim() };
+};
 
-export function draftsServer(dir: string) {
-  const save = (drafts: Record<string, Draft>) => fs.writeFileSync(draftsFile(dir), JSON.stringify(drafts, null, 2));
+export function progressServer(dir: string) {
   return createSdkMcpServer({
-    name: "drafts",
+    name: "progress",
     alwaysLoad: true,
     tools: [
       tool(
-        "save_draft",
-        "Keep a message the owner asked you to draft, word for word, so it can be sent later: the chat isn't kept, and only a saved draft survives. Not a step before sending: when they ask you to send or tell someone, send it, and the approval card shows them the text. Pass `id` to replace a saved draft with its new version.",
+        "save_progress",
+        "Keep unfinished work so a later chat can pick it up: the chat isn't kept, and only what's saved here survives. One item each. For a message the owner asked you to draft, `text` is the message word for word. For a half-done task, `text` says what's done and what's left. Not a step before sending: when they ask you to send or tell someone, send it, and the approval card shows them the text. Pass `id` to replace an item with its new version.",
         {
-          to: z.string().describe("who it's for, and the channel or DM it goes in if you've looked it up"),
+          about: z.string().describe("one line: what it is and who it's for, e.g. 'Draft DM to Sam Kumar: on-call schedule by Monday'"),
           text: z.string(),
           id: z.string().optional(),
         },
-        async ({ to, text: body, id }) => {
-          const drafts = loadDrafts(dir);
-          if (id && !drafts[id]) return fail(`no draft ${id}`);
-          const key = id ?? `d${Math.max(0, ...Object.keys(drafts).map((k) => Number(k.slice(1)))) + 1}`;
-          drafts[key] = { to, text: body };
-          save(drafts);
+        async ({ about, text: body, id }) => {
+          const ids = progressIds(dir);
+          if (id && !ids.includes(id)) return fail(`no item ${id}`);
+          const key = id ?? `p${Math.max(0, ...ids.map((k) => Number(k.slice(1)) || 0)) + 1}`;
+          fs.mkdirSync(progressDir(dir), { recursive: true });
+          fs.writeFileSync(progressFile(dir, key), `# ${about.replace(/\s+/g, " ").trim()}\n${body.trim()}\n`);
           return text(`saved as ${key}`);
         },
       ),
       tool(
-        "discard_draft",
-        "Remove a saved draft the owner no longer wants. A draft that was sent is removed for you.",
+        "read_progress",
+        "Read an unfinished item listed in <progress>. Read a draft before sending it, and send its text as it is.",
+        { id: z.string() },
+        async ({ id }) => (fs.existsSync(progressFile(dir, id)) ? text(fs.readFileSync(progressFile(dir, id), "utf8")) : fail(`no item ${id}`)),
+      ),
+      tool(
+        "drop_progress",
+        "Remove an item the owner no longer wants, or a task that's finished. A draft that was sent is removed for you.",
         { id: z.string() },
         async ({ id }) => {
-          const drafts = loadDrafts(dir);
-          if (!drafts[id]) return text(`${id} is already gone`);
-          delete drafts[id];
-          save(drafts);
-          return text(`discarded ${id}`);
+          if (!fs.existsSync(progressFile(dir, id))) return text(`${id} is already gone`);
+          fs.rmSync(progressFile(dir, id));
+          return text(`dropped ${id}`);
         },
       ),
     ],
@@ -196,16 +205,16 @@ export function draftsServer(dir: string) {
 // Matched on the text the bot proposed, so a draft the owner edited on the card goes too.
 export function dropSentDraft(dir: string, proposed: string) {
   const same = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
-  const drafts = loadDrafts(dir);
-  const kept = Object.fromEntries(Object.entries(drafts).filter(([, d]) => !same(d.text, proposed)));
-  if (Object.keys(kept).length !== Object.keys(drafts).length) fs.writeFileSync(draftsFile(dir), JSON.stringify(kept, null, 2));
+  for (const id of progressIds(dir)) if (same(readProgress(dir, id).text, proposed)) fs.rmSync(progressFile(dir, id));
 }
 
-// Saved drafts, shown with memory at the start of a session.
-export function draftsBlock(dir: string) {
-  const drafts = Object.entries(loadDrafts(dir));
-  return drafts.length
-    ? "\n<drafts>\nSaved earlier and not sent. To send one, send its text as it is here.\n" + drafts.map(([id, d]) => `<draft id="${id}" to="${d.to}">\n${d.text}\n</draft>`).join("\n") + "\n</drafts>"
+// The index of unfinished work, given with memory at the start of a session.
+export function progressBlock(dir: string) {
+  const ids = progressIds(dir);
+  return ids.length
+    ? "\n<progress>\nUnfinished work, one item each (read one with read_progress before acting on it):\n" +
+        ids.map((id) => `- ${id}: ${readProgress(dir, id).about}`).join("\n") +
+        "\n</progress>"
     : "";
 }
 

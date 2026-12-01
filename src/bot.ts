@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { query, type PermissionResult } from "@anthropic-ai/claude-agent-sdk";
-import { draftsBlock, draftsServer, dropSentDraft, findChannel, knownBlock, memoryServer, slackServer, type Slack } from "./tools.ts";
+import { dropSentDraft, findChannel, knownBlock, memoryServer, progressBlock, progressServer, slackServer, type Slack } from "./tools.ts";
 
 export type Bot = { name: string; owner: string; slackUser: string; model: string; effort: string; memoryMode: string };
 export type Emit = (e: Record<string, unknown>) => void;
@@ -80,7 +80,7 @@ export async function runTurn(t: Turn) {
   const log: any[] = [];
   let sessionId = t.sessionId;
   const real = t.slack === null;
-  const loaded = () => knownBlock(t.memoryDir, t.memoryMode) + draftsBlock(t.memoryDir);
+  const loaded = () => knownBlock(t.memoryDir, t.memoryMode) + progressBlock(t.memoryDir);
   const memory = loaded();
   const inMessage = memoryAt === "message";
   const now = t.at ?? Date.now();
@@ -119,7 +119,7 @@ export async function runTurn(t: Turn) {
       mcpServers: {
         slack: real ? realSlackServer : slackServer(t.slack!, t.bot.slackUser),
         memory: memoryServer(t.memoryDir, t.memoryMode, t.emit),
-        drafts: draftsServer(t.memoryDir),
+        progress: progressServer(t.memoryDir),
       },
       disallowedTools: real ? slackWrites : [],
       cwd: workDir,
