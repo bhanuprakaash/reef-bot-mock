@@ -168,7 +168,7 @@ function snapshot() {
   ]
     .sort((a, b) => a.at - b.at)
     .slice(-40);
-  return { type: "snapshot", messages, cards: cards.list(store).filter((c) => c.status === "pending"), running: !!current };
+  return { type: "snapshot", messages, cards: cards.list(store).filter((c) => c.status === "pending"), running: current?.runId ?? null };
 }
 
 const readBody = (req: http.IncomingMessage) =>
@@ -204,8 +204,10 @@ http
       return json(res, { event, duplicate: !changes });
     }
     if (req.method === "POST" && req.url === "/stop") {
-      current?.abort.abort();
-      return json(res, { stopped: !!current });
+      const { run_id } = await readBody(req);
+      const hit = !!current && current.runId === run_id;
+      if (hit) current!.abort.abort();
+      return json(res, { stopped: hit });
     }
     if (req.url === "/stream") {
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });

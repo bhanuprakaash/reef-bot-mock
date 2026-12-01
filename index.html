@@ -90,7 +90,7 @@
 <script>
   // Real refs: the form moves in and out of the page, and id globals vanish while it's detached.
   const [log, f, q] = ["log", "f", "q"].map((id) => document.getElementById(id));
-  let botName = "Bot", status = null, label = null, tick = 0, reply = null, buf = "";
+  let botName = "Bot", runId = null, status = null, label = null, tick = 0, reply = null, buf = "";
   const mine = new Set(); // ids of messages this tab sent: the stream's `event` for them is a copy
   const starters = ["What did I miss?", "Who's waiting on me?", "What did I promise?"];
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; return n; };
@@ -168,13 +168,13 @@
   const failure = (error) => put(el("div", "error", error === "stopped" ? "Stopped." : `Something went wrong: ${error}`));
   const card = (c) => put(approval({ id: c.id, tool: "send_message", input: { channel: c.channel, reply_to: c.reply_to, text: c.text } }));
 
-  function working(on) {
-    clearInterval(tick); status?.remove(); status = label = null; reply = null;
+  function working(on, id = null) {
+    clearInterval(tick); status?.remove(); status = label = null; reply = null; runId = id;
     if (!on) return;
     const timer = el("span", "clock", "0:00"), stop = el("button", "quiet", "Stop"), t0 = Date.now();
     label = el("span", "text", "Working…");
     status = el("div", "status"); status.append(el("span", "dot working"), label, timer, stop);
-    stop.onclick = () => fetch("/stop", { method: "POST" });
+    stop.onclick = () => fetch("/stop", { method: "POST", body: JSON.stringify({ run_id: runId }) });
     tick = setInterval(() => { const s = Math.floor((Date.now() - t0) / 1000); timer.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }, 1000);
     log.append(status);
     scrollTo(0, document.body.scrollHeight);
@@ -190,10 +190,10 @@
         if (m.who === "you") { you(m.text, m.at); if (m.status === "failed") failure(m.error); }
         else { markdown(put(el("div", "reply chat")), m.reply); footer(m.meta, m.at); }
       s.cards.forEach(card);
-      if (s.running) working(true);
+      if (s.running) working(true, s.running);
     },
     event(e) { if (!mine.has(e.source_id)) { started(); you(e.text, e.at); } },
-    run_start() { working(true); },
+    run_start(e) { working(true, e.run_id); },
     status(e) { reply = null; if (label) label.textContent = e.text; },
     text(e) { if (!reply) { reply = put(el("div", "reply chat")); buf = ""; } buf += e.text; markdown(reply, buf); if (label) label.textContent = "Writing…"; },
     memory(e) { reply = null; put(el("div", "footer", `✎ ${e.file}: ${e.text}`)); },
