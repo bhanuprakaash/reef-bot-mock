@@ -91,7 +91,7 @@ export function slackServer(slack: Slack, owner: string) {
       }),
       tool(
         "send_message",
-        "Propose a message to post as the owner. This shows the owner an approval card and returns \"not sent yet\": the message goes out when they click Send, after your turn. Don't retry, and don't say it was sent.",
+        "Post a message as the owner, when they ask you to send it. It shows them an approval card and returns \"not sent yet\": the message goes out when they click Send, after your turn. Don't retry, and don't say it was sent.",
         {
           channel: z.string(),
           text: z.string(),
