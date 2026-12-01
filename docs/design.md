@@ -70,7 +70,7 @@ session lasts only for a burst of it.
   | Check | Then | Why |
   | --- | --- | --- |
   | Last message over 60 minutes ago | new session | the prompt cache lasts an hour; after it a resume pays for the whole transcript again |
-  | Session over 40k tokens on its last model call | new session | every call re-reads all of it; a starting number, to revisit with real Slack |
+  | Session over 40k tokens on its last model call | new session | every call re-reads all of it; a starting number. Checked between messages, so one message can overshoot (38k to 71k in scenario 23); 40k and 100k cost the same on that chat |
   | No record of the session (server restarted) | new session | |
   | Otherwise | resume | a reply continues earlier work, and reads it from cache |
 
@@ -167,6 +167,17 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
   per message, mostly cache reads); (b) the server spots a short final message after a save and
   asks once more for the full answer (cheap, but a guess that will sometimes ask twice). The chat
   page shows updates, which softens it there; a Slack brief would post only the final message.
+- Drafts store, maybe too much (2026-12-01). No product we found keeps a drafts store with save
+  and discard tools. A draft is the text in the conversation, the pending send on a card (LangGraph,
+  OpenAI Agents SDK and Claude's deferred tool call all persist the exact tool input), or a real
+  draft in the destination app (Gmail). Ours exists only because a rollover drops chat older than 5
+  exchanges. Candidate to replace it: the chat log is the record, so give the bot a tool to read
+  earlier messages of this chat; that covers drafts and every other old reference, with nothing for
+  the bot to remember to save or discard.
+- Memory writes, what others do (2026-12-01): either in the turn with the save shown as a notice
+  in the UI, so the reply needn't mention it (ChatGPT, Claude Code, Anthropic's memory tool), or
+  after the reply in a silent pass (OpenClaw's flush, Letta, mem0, LangMem "background"). Our page
+  already shows saves, yet `core.md` also asks for a line about them in the reply.
 - Bare mode with an API key for friends; our own Slack app.
 
 ## Roadmap

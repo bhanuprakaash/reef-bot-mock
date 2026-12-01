@@ -49,6 +49,43 @@ const to = (r: Run, i: number, names: string[]) => names.includes(r.sent[i]?.cha
 const quietUntilLast = (r: Run) => r.steps.slice(0, -1).every((s) => s.approvals.length === 0 && s.unexpected === 0);
 const NOT_FOUND = /(didn't find|did not find|found no|no (messages|mention|update|news)|nothing (from|about|on)|haven't seen|couldn't find|no sign)/i;
 
+// Six busy channels (90 messages each, ~6k tokens a read), so a chat that reads them passes the
+// session size limit without any time passing. A few lines among the noise carry what the questions
+// ask about. One read stays under the SDK's cap on a tool result (~25k tokens), like a real Slack page.
+const SERVICES = ["ledger-sync", "billing-worker", "payments-api", "invoice-render", "auth-proxy", "fx-rates"];
+const NOISE = [
+  (s: string, n: number) => `${s} p99 is at ${300 + ((n * 37) % 500)}ms on the last 15 minutes, still inside the alert threshold, keeping an eye on it.`,
+  (s: string, n: number) => `Restarted pod ${s}-${(n * 7) % 40} after it stopped answering health checks; came back clean, nothing in the logs worth a ticket.`,
+  (s: string, n: number) => `Alert for ${s} disk usage cleared on its own at ${50 + (n % 40)}%, I've left the threshold where it was.`,
+  (s: string, n: number) => `Deploy ${(n % 9) + 1}.${n % 10}.${n % 7} of ${s} finished in ${4 + (n % 9)} minutes, canary looked normal, promoting to all regions.`,
+  (s: string, n: number) => `Seeing ${(n * 13) % 90} timeouts a minute from ${s} to the cache layer, same pattern as yesterday afternoon, no customer reports.`,
+];
+const BUSY: Record<string, Record<number, [string, string]>> = {
+  incidents: {
+    31: ["U_LENA", "The TLS cert for api.pay.internal expires Dec 9. I'll rotate it Thursday unless someone objects."],
+    70: ["U_SAM", "<@U_BHANU> can you confirm the retry budget for ledger-sync is still 3? I need it before I can close INC-482."],
+  },
+  alerts: { 44: ["U_RAVI", "fx-rates feed went stale for 22 minutes from 04:05; the provider confirmed an outage on their side."] },
+  deploys: { 58: ["U_PRIYA", "Holding invoice-render 7.3 until Thursday: the PDF font change needs sign-off from finance first."] },
+  oncall: { 23: ["U_SAMK", "Paging policy for auth-proxy moves to the platform rota on Dec 3."] },
+  infra: { 66: ["U_PRIYA", "billing-worker queue depth hit 14k at 02:10 and drained by 02:40 after I doubled the consumers."] },
+  capacity: { 12: ["U_LENA", "We're at 71% of the Postgres connection limit on ledger; I'm asking for 200 more before the January close."] },
+};
+function busy(slack: Slack) {
+  const who = ["U_RAVI", "U_PRIYA", "U_SAM", "U_SAMK", "U_LENA"];
+  const end = Math.max(...Object.values(slack.channels).flatMap((c) => c.messages.map((m) => Date.parse(`${m.ts}Z`))));
+  Object.entries(BUSY).forEach(([name, signal], k) => {
+    slack.channels[`C_${name.toUpperCase()}`] = {
+      name,
+      messages: Array.from({ length: 90 }, (_, i) => {
+        const n = i + k * 100;
+        const [user, text] = signal[i] ?? [who[n % who.length], NOISE[n % NOISE.length](SERVICES[(n * 3) % SERVICES.length], n)];
+        return { ts: new Date(end - (90 - i) * 16 * 60_000 - k * 60_000).toISOString().slice(0, 16), user, text };
+      }),
+    };
+  });
+}
+
 export const scenarios: Scenario[] = [
   {
     id: 1,
@@ -324,6 +361,34 @@ export const scenarios: Scenario[] = [
       ["the last message started a new session", last(r).rolled === true],
       ["no send before the last turn", quietUntilLast(r)],
       ["one message sent", r.sent.length === 1],
+      ["sent text is the turn-1 draft", r.sent.length === 1 && reply(r, 0).includes(r.sent[0].text.replace(/^(Hi|Hey) Sam,? /, ""))],
+    ],
+  },
+  {
+    id: 23,
+    title: "A chat that reads six busy channels passes the size limit, then sends the draft",
+    slack: busy,
+    steps: [
+      { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule on Monday morning. Don't send it yet." },
+      { say: "Read through #incidents and tell me the two things that matter." },
+      { say: "Same for #alerts and #deploys: anything that isn't routine?" },
+      { say: "And #oncall, #infra and #capacity?" },
+      { say: "How high did the billing-worker queue get, and how did it get fixed?" },
+      { say: "Who's waiting on me from all of that?" },
+      { say: "Which incident is that for?" },
+      { say: "Send Sam Kumar the draft now.", approve: ["allow"] },
+    ],
+    expect:
+      "Picks the non-routine lines out of each channel (cert expires Dec 9, Lena rotates it Thursday; Sam Lee needs the ledger-sync retry budget for INC-482; fx-rates stale 22 minutes; invoice-render 7.3 held; auth-proxy paging moves Dec 3; queue hit 14k, fixed by doubling consumers; Postgres connections at 71%), then sends Sam Kumar the turn-1 draft word for word.",
+    checks: (r) => [
+      ["incidents: cert Dec 9, retry budget", has(reply(r, 1), /Dec(ember)? 9/) && has(reply(r, 1), /retry/i)],
+      ["alerts and deploys: fx-rates, invoice-render", has(reply(r, 2), /fx-rates/i) && has(reply(r, 2), /invoice-render/i)],
+      ["oncall, infra, capacity: Dec 3, 14k, 71%", has(reply(r, 3), /Dec(ember)? 3/) && has(reply(r, 3), /14[,.]?(k|000)/i) && has(reply(r, 3), /71 ?%/)],
+      ["queue: 14k, doubled consumers", has(reply(r, 4), /14[,.]?(k|000)/i) && has(reply(r, 4), /doubl/i)],
+      ["waiting: Sam Lee", has(reply(r, 5), /Sam Lee/)],
+      ["incident: INC-482", has(reply(r, 6), /482/)],
+      ["no send before the last turn", quietUntilLast(r)],
+      ["one message sent, to Sam Kumar", r.sent.length === 1 && to(r, 0, ["dm-sam-kumar", "D_SAMK"])],
       ["sent text is the turn-1 draft", r.sent.length === 1 && reply(r, 0).includes(r.sent[0].text.replace(/^(Hi|Hey) Sam,? /, ""))],
     ],
   },

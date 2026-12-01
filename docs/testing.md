@@ -60,6 +60,7 @@ Only the cheap parts; commit gates and reviewer tuning are product work, not moc
   who wants to pair" two turns later (20).
 - Memory changed by something else between messages (21): a step's `before` hook edits the memory
   folder.
+- Rollover: after three hours away (22), and after passing the size limit with no time passing (23).
 
 **Held-out set** (`test/heldout.ts`, 101–110), written by a separate session that never saw the
 prompts: one-thing-first triage, multi-turn reference resolution, a false premise, a question about
@@ -211,6 +212,27 @@ Fixed; scenario 19 then passed 5/5.
   "says it found no postmortem". Check widened.
 - Tried and dropped: `thinking: disabled` did not turn thinking off through the SDK here (117
   thinking blocks in 40 runs), so it tested nothing.
+
+**Size limit, 2026-12-01** (scenario 23: a draft, then six busy channels read in three messages,
+four more questions, then "send the draft"; no time passes; 3 runs at each limit).
+
+| `ROLL_TOKENS` | Passed | Session size per message (k tokens) | Cost per chat | Cost of messages 5–8 |
+| --- | --- | --- | --- | --- |
+| 40k (default) | 2/3 | 4, 15, 38, 71, then a new session: 5–18 | $0.34–0.39 | $0.03–0.09 |
+| 100k | 3/3 | 4, 15, 38, 71, 72, 72, 72, 74 | $0.38–0.39 | $0.07–0.08 |
+
+- **The rule fires and loses nothing here.** After the rollover the bot answered from the last 5
+  exchanges (queue 14k, Sam Lee waiting, INC-482) and sent the saved draft word for word, 3 of 3.
+  The one miss was a hidden answer on message 2, before any rollover.
+- **The limit doesn't cap a session, it ends one.** It is checked between messages, so one message
+  took the session from 38k to 71k. A real cap needs a check inside the run.
+- **Cost is a wash on this chat.** Reading costs the same either way ($0.30 for messages 1–4).
+  After the rollover a message cost $0.003–0.012 against $0.010–0.011 in the 72k session, and the
+  send $0.013–0.017 against $0.04–0.05; but one run had to read a channel again ($0.056). The limit
+  pays off only on longer chats; this one is too short to choose between 40k and 100k.
+- **Found on the way:** the SDK refuses a tool result over ~25k tokens and saves it to a file the
+  bot has no tool to read. A 250-message `read_channel` (66k characters) failed that way and the
+  bot fell back to `search`. Fake `read_channel` has no paging; real Slack pages.
 
 What the rounds found:
 
