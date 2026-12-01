@@ -202,13 +202,17 @@ async function run(runId: string, rows: Row[]) {
     if (result?.subtype !== "success") throw new Error(result?.subtype ?? "no result");
     if (result.is_error) throw new Error(result.result || "error");
     const meta = { usd, ms: Date.now() - started, turns: result.num_turns, ...(label ? { label } : {}) };
+    const { read, failed } = reads(log);
+    // A source that couldn't be read is never a quiet day: the worker says so, after the brief or alone.
+    const unread = [...failed].map((s) => sourceName[s]).join(" and ");
+    const failedLine = timer && unread ? `Couldn't read ${unread} this time, so this doesn't cover it${timer.kind === "routine" ? "; the next brief will" : ""}.` : "";
     // A timer run says only what it passed to notify_owner; one that passed nothing is silent: no row.
-    const text: string = timer ? notes.join("\n\n") : result.result || reply;
+    const text: string = timer ? [notes.join("\n\n"), failedLine].filter(Boolean).join("\n\n") : result.result || reply;
     const target = timer?.target ?? "web";
-    const { read } = reads(log);
     transaction(() => {
       if (timer?.kind === "routine")
-        for (const source of read) db.prepare("INSERT OR REPLACE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, started, Date.now());
+        for (const source of read)
+          if (!failed.has(source)) db.prepare("INSERT OR REPLACE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, started, Date.now());
       if (text) db.prepare("INSERT INTO outbox (run_id, prompt, reply, meta, created_at, target) VALUES (?, ?, ?, ?, ?, ?)").run(runId, prompt, text, JSON.stringify(meta), Date.now(), target);
       const { changes } = db.prepare("UPDATE events SET status = 'done', updated_at = ? WHERE run_id = ?").run(Date.now(), runId);
       if (changes !== rows.length) throw new Error(`committed ${changes} of ${rows.length} events`);
@@ -239,15 +243,28 @@ function bookmarksBlock(started: number) {
   );
 }
 
-// The sources a run read: a source's bookmark moves only when the run read it.
+// The sources a run read, and those where a read failed with an error that could work later (timeout,
+// server error, rate limit, expired sign-in). Not in the channel, or no such channel, is an answer, not a failure.
+// One failed call keeps that source's bookmark, even if a retry worked: the retry may have read less.
+const retryable = /timeout|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|fetch failed|\b5\d\d\b|server error|internal_error|unavailable|rate.?limit|ratelimited|\b429\b|expired|invalid_auth|token_revoked|not_authed|unauthori[sz]ed|\b401\b/i;
 function reads(log: any[]) {
   const read = new Set<string>();
-  for (const m of log)
+  const failed = new Set<string>();
+  const calls = new Map<string, string>(); // tool_use id → source
+  for (const m of log) {
     if (m.type === "assistant")
       for (const b of m.message.content)
-        if (b.type === "tool_use" && sources.includes(b.name.split("__")[1]) && !/send_message/.test(b.name)) read.add(b.name.split("__")[1]);
-  return { read };
+        if (b.type === "tool_use" && sources.includes(b.name.split("__")[1]) && !/send_message/.test(b.name)) {
+          read.add(b.name.split("__")[1]);
+          calls.set(b.id, b.name.split("__")[1]);
+        }
+    if (m.type === "user" && Array.isArray(m.message.content))
+      for (const b of m.message.content)
+        if (b.type === "tool_result" && b.is_error && calls.has(b.tool_use_id) && retryable.test(JSON.stringify(b.content))) failed.add(calls.get(b.tool_use_id)!);
+  }
+  return { read, failed };
 }
+const sourceName: Record<string, string> = { slack: "Slack", gmail: "Gmail" };
 
 // Where a committed message goes. web: the chat page over SSE. slack_dm: a stub, kept in
 // data/slack_dm.jsonl, not shown in the web chat.

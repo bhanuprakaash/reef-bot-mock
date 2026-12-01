@@ -156,6 +156,14 @@ const gmailWith = (f: Folders, thread: string, from: string, subject: string, te
   fixtureWith(f, "gmail", (x, ts) => ((x.threads[thread] ??= { subject, messages: [] }).messages.push({ ts, from, to: "Bhanu", text })), ago);
 // Something new for a brief to report, so a routine isn't silent.
 const news = (f: Folders) => slackWith(f, "D_SAMK", "U_SAMK", "Reminder: I need the December on-call schedule before Friday's planning meeting.");
+// The fixture copy with `fault` set: every read of that source fails with it.
+function down(f: Folders, name: "slack" | "gmail", fault = "timeout") {
+  const file = fixtureWith(f, name, () => {}, 0);
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), fault }));
+  return file;
+}
+const bookmark = (f: Folders, source: string) => rows(f, `SELECT since FROM bookmarks WHERE source = '${source}'`)[0]?.since;
+const SLACK_DOWN = "Couldn't read Slack this time, so this doesn't cover it; the next brief will.";
 const set = (f: Folders, sql: string, ...args: any[]) => exec(f, sql, ...args);
 const H = 3_600_000;
 
@@ -508,6 +516,58 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(rows(f, "SELECT id FROM outbox").length, 1, "second run: silent");
       assert.equal(s.msgs.filter((m) => m.type === "commit").length, 1);
       console.log(`  brief: ${commit.reply.slice(0, 240).replace(/\n/g, " ")}…`);
+      s.kill();
+    },
+  ],
+  [
+    "failed read: Slack down → the brief from Gmail plus one line naming Slack; Slack's bookmark stays, Gmail's moves",
+    async () => {
+      const f = folders([brief()]);
+      (await start(f)).kill();
+      const old = Date.now() - 20 * H;
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?), ('gmail', ?, ?)", old, old, old, old);
+      const gmail = gmailWith(f, "t_budget", "Lena Ortiz <lena@company.example>", "Cloud budget sign-off", "Bhanu, I need your sign-off on the January cloud budget by Wednesday.", 2 * H);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: down(f, "slack"), GMAIL_FIXTURE: gmail });
+      const t0 = Date.now();
+      dueNow(f);
+      const { reply } = await s.next("commit");
+      assert.match(reply, /budget/i, `from Gmail: ${reply}`);
+      assert.ok(reply.endsWith(`\n\n${SLACK_DOWN}`), `ends with the line: ${reply}`);
+      assert.equal(reply.split(SLACK_DOWN).length, 2, "the line once");
+      assert.equal(bookmark(f, "slack"), old, "Slack's bookmark unchanged");
+      assert.ok(bookmark(f, "gmail") >= t0, "Gmail's bookmark moved");
+      console.log(`  brief: ${reply.replace(/\n/g, " ")}`);
+      s.kill();
+    },
+  ],
+  [
+    "failed read on a quiet day: Slack down and nothing new in Gmail → the line alone",
+    async () => {
+      const f = folders([brief()]);
+      (await start(f)).kill();
+      const old = Date.now() - 20 * H;
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?), ('gmail', ?, ?)", old, old, old, old);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: down(f, "slack") });
+      dueNow(f);
+      const { reply } = await s.next("commit");
+      assert.equal(reply, SLACK_DOWN);
+      assert.equal(bookmark(f, "slack"), old, "Slack's bookmark unchanged");
+      assert.ok(bookmark(f, "gmail") > old, "Gmail's bookmark moved");
+      s.kill();
+    },
+  ],
+  [
+    "not_in_channel is an answer, not a failed read: no line, the bookmark moves",
+    async () => {
+      const f = folders([{ ...brief(), prompt: "Morning brief: what's new in #eng and #leads since the last brief." }]);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: news(f) });
+      const t0 = Date.now();
+      dueNow(f);
+      await until(() => rows(f, "SELECT id FROM events WHERE status = 'done'").length === 1);
+      const results = runs(f)[0].log.filter((m: any) => m.type === "user" && Array.isArray(m.message.content)).flatMap((m: any) => m.message.content);
+      assert.ok(results.some((b: any) => b.is_error && /not_in_channel/.test(JSON.stringify(b.content))), "the run hit not_in_channel");
+      for (const r of rows(f, "SELECT reply FROM outbox")) assert.doesNotMatch(r.reply, /Couldn't read/);
+      assert.ok(bookmark(f, "slack") >= t0, "Slack's bookmark moved");
       s.kill();
     },
   ],

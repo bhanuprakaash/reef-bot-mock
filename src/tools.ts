@@ -434,7 +434,7 @@ export function notifyServer(owner: string, notes: string[]) {
     tools: [
       tool(
         "notify_owner",
-        `Tell ${owner} something from a routine or follow-up run: the brief itself, or what changed. The whole message goes here; nothing else from this run reaches them.`,
+        `Tell ${owner} something from a routine or follow-up run: the brief itself, or what changed. The whole message goes here; nothing else from this run reaches them. A source you couldn't read (a timeout, an error) is reported for you in a line after it, so leave it out; if that's all there is to say, don't call this.`,
         { text: z.string() },
         async ({ text: body }) => {
           notes.push(body.trim());
