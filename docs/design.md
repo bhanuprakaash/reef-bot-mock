@@ -160,13 +160,13 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
 
 - If a user's persona says "just send it, don't ask", does the persona or the core win?
 - Routines: how the bot behaves when nobody is there to answer an approval card.
-- Hidden answer: the bot works the answer out, saves to memory, and its final message only reports
-  the save. A reminder in the memory tools' result cut it from 22% to 7% of turns that save
-  ([testing.md](testing.md)). To end it, pick one: (a) memory writes move to a second, unseen pass
-  after the reply, so nothing sits between the answer and the final message (one more model call
-  per message, mostly cache reads); (b) the server spots a short final message after a save and
-  asks once more for the full answer (cheap, but a guess that will sometimes ask twice). The chat
-  page shows updates, which softens it there; a Slack brief would post only the final message.
+- Hidden answer: the bot works the answer out in its thinking, saves to memory, and its final
+  message only reports the save; it takes the thinking for a message the owner saw. Two changes
+  cut it from 22% to 2% of turns that save ([testing.md](testing.md)): a reminder in the memory
+  tools' result, and `core.md` no longer asking for a line about saves (the page shows them). What
+  is left follows a large read. To end it: memory writes move to a silent pass after the reply
+  (OpenClaw, Letta, mem0 do this), at one more model call per message. A Slack brief posts only
+  the final message, so decide before routines.
 - Drafts store, maybe too much (2026-12-01). No product we found keeps a drafts store with save
   and discard tools. A draft is the text in the conversation, the pending send on a card (LangGraph,
   OpenAI Agents SDK and Claude's deferred tool call all persist the exact tool input), or a real

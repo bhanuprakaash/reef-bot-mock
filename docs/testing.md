@@ -213,6 +213,21 @@ Fixed; scenario 19 then passed 5/5.
 - Tried and dropped: `thinking: disabled` did not turn thinking off through the SDK here (117
   thinking blocks in 40 runs), so it tested nothing.
 
+**Hidden answer, second step, 2026-12-01.** `core.md` asked for a line in the reply about each
+save of a person fact; the page shows saves on its own. The line now says the owner sees each
+save as it happens, so the reply stays the answer. Same count as above:
+
+| | Hidden | Scenario 3 | Scenario 4 | Held-out 110 | Held-out 116 |
+| --- | --- | --- | --- | --- | --- |
+| Reminder only | 9 of 137 (7%) | 3 of 13 | 1 of 23 | 0 of 23 | 3 of 28 |
+| Reminder + core line | 2 of 121 (2%) | 0 of 13 | 0 of 13 | 0 of 13 | 0 of 13 |
+
+- Full sets, 3 runs: tuning 64/69, held-out 46/51 (before: 60/66, 44/51). Failing: 8 and 106 as
+  ever, 23 (1/3), 101 and 108 once each (108 wrote a link's host wrong, the first seen).
+- **Both left are message 2 of scenario 23**, right after a 6k-token channel read. One reply said
+  "I've covered the two things that matter in my message above": the bot takes its own thinking
+  for a message the owner saw. Wording won't end that; see Open in [design.md](design.md).
+
 **Size limit, 2026-12-01** (scenario 23: a draft, then six busy channels read in three messages,
 four more questions, then "send the draft"; no time passes; 3 runs at each limit).
 
