@@ -82,7 +82,9 @@ export async function runTurn(t: Turn) {
   const real = t.slack === null;
   const memory = knownBlock(t.memoryDir, t.memoryMode) + progressBlock(t.memoryDir);
   const inMessage = memoryAt === "message";
-  const now = t.at ?? Date.now();
+  const startedAt = Date.now();
+  const now = t.at ?? startedAt;
+  const touched = new Set<string>(); // memory and progress files this turn's own tools wrote
   const last = t.sessionId ? seen.get(t.sessionId) : undefined;
   // Every file, not only what <known> shows: a file read on demand can change too (scenario 21).
   const files = memoryFiles(t.memoryDir);
@@ -120,8 +122,8 @@ export async function runTurn(t: Turn) {
       strictMcpConfig: true,
       mcpServers: {
         slack: real ? realSlackServer : slackServer(t.slack!, t.bot.slackUser),
-        memory: memoryServer(t.memoryDir, t.memoryMode, t.emit),
-        progress: progressServer(t.memoryDir),
+        memory: memoryServer(t.memoryDir, t.memoryMode, t.emit, touched),
+        progress: progressServer(t.memoryDir, t.emit, touched),
       },
       disallowedTools: real ? slackWrites : [],
       cwd: workDir,
@@ -165,10 +167,21 @@ export async function runTurn(t: Turn) {
         else if (b.type === "thinking" && b.thinking) t.emit({ type: "update", text: b.thinking });
     if (m.type === "user" && Array.isArray(m.message.content))
       for (const b of m.message.content)
-        if (b.type === "tool_result" && !b.is_error && proposed.has(b.tool_use_id)) dropSentDraft(t.memoryDir, proposed.get(b.tool_use_id)!);
+        if (b.type === "tool_result" && !b.is_error && proposed.has(b.tool_use_id))
+          for (const r of dropSentDraft(t.memoryDir, proposed.get(b.tool_use_id)!)) {
+            touched.add(r.file);
+            t.emit({ type: "memory", action: "removed", file: r.file, text: `removed: ${r.about}` });
+          }
     if (m.type === "result") result = m;
   }
-  // After the turn, so the bot's own saves (already in the session as tool calls) aren't sent again.
-  if (sessionId) seen.set(sessionId, { files: memoryFiles(t.memoryDir), at: now, tokens });
+  // What the session saw: memory as the turn started, plus the bot's own writes (already in the session as
+  // tool calls). A change by another chat during the turn stays unseen. A turn cut off before its first
+  // model reply keeps the earlier size. `at` is when the turn ended, not when its message arrived.
+  if (sessionId) {
+    const after = memoryFiles(t.memoryDir);
+    const saw = { ...files };
+    for (const f of touched) if (f in after) saw[f] = after[f]; else delete saw[f];
+    seen.set(sessionId, { files: saw, at: now + (Date.now() - startedAt), tokens: tokens || (last?.tokens ?? 0) });
+  }
   return { sessionId, log, result, rolled: !!t.sessionId && !resume, tokens };
 }

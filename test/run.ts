@@ -48,7 +48,7 @@ async function play(sc: Scenario, n: number) {
   const original = new Set(Object.values(slack.channels).flatMap((c) => c.messages));
   const seeded = Object.values(readDir(memoryDir)).join("\n");
 
-  const steps: StepResult[] = [];
+  const steps: (StepResult & { final?: string })[] = []; // final: the turn's last text, what a new session gets as history
   const sent: Run["sent"] = []; // in the order they were sent
   const counted = new Set(original);
   const logs: any[] = [];
@@ -58,7 +58,7 @@ async function play(sc: Scenario, n: number) {
   for (const step of sc.steps) {
     later += step.gap ?? 0;
     const plan = [...(step.approve ?? [])];
-    const res: StepResult = { say: step.say, reply: "", tools: [], approvals: [], unexpected: 0, memory: {}, usd: 0, ms: 0 };
+    const res: StepResult & { final?: string } = { say: step.say, reply: "", tools: [], approvals: [], unexpected: 0, memory: {}, usd: 0, ms: 0 };
     step.before?.(memoryDir, slack);
     // Messages a step adds to Slack arrived from others; only the bot's sends count as sent.
     for (const c of Object.values(slack.channels)) for (const m of c.messages) counted.add(m);
@@ -70,7 +70,7 @@ async function play(sc: Scenario, n: number) {
       memoryMode,
       slack,
       sessionId,
-      history: steps.map((s) => ({ say: s.say, reply: s.reply })),
+      history: steps.map((s) => ({ say: s.say, reply: s.final || s.reply })),
       at: Date.now() + later * 60_000,
       prompt: step.say,
       emit: (e) => {
@@ -91,7 +91,8 @@ async function play(sc: Scenario, n: number) {
     res.ms = Date.now() - started;
     // total_cost_usd is the session's running total: subtract only when the session was resumed.
     res.usd = (turn.result?.total_cost_usd ?? 0) - (sameSession ? total : 0);
-    total = turn.result?.total_cost_usd ?? total;
+    res.final = (turn.result as { result?: string } | undefined)?.result;
+    total = turn.result?.total_cost_usd ?? (sameSession ? total : 0);
     for (const c of Object.values(slack.channels))
       for (const m of c.messages)
         if (!counted.has(m)) {

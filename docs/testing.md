@@ -329,6 +329,30 @@ progress store; logs not kept).
 - **Harness fix:** messages added in the same minute shared a fake link (the judge caught three
   replies citing one link). New messages and sends now carry seconds.
 
+**Review fixes, 2026-12-01** (a code review of PR 3; ten findings, nine fixed in code, one by
+updating `CLAUDE.md`; 3 runs; logs not kept).
+
+| Set | Passed | Failing |
+| --- | --- | --- |
+| Tuning 1–26 | 68/78 | 4 (0/3), 8 (0/3, as ever), 22 (0/3, the test's data), 24 (2/3) |
+| Held-out 101–117 | 47/51 | 106 (0/3, vault), 101 (2/3, length) |
+
+- **22 failed on its own data:** the draft promised the schedule "on Monday morning" and the test
+  ran on a Tuesday, so all three runs read the draft and asked before sending a promise already
+  past. That's the right call. The same draft is in 23–25; all four now say "by the end of next
+  week". Re-run of 22–25: 11/12; 23's miss was the hidden answer after a large read (2% case).
+- **4 is flaky, not the prompt:** same day, 6 runs each, the new `core.md` wording 4/6, the old
+  2/6. Every miss searches "payments" and "outage", reads `loops.md` and stops without reading
+  #eng. Earlier today it passed 6/6. A depth problem to look at on its own.
+- **24's miss:** it summarised its unconfirmed memory loops ("the Kafka retention sign-off")
+  without naming Marta. A judgement on stale notes, not a lost fact.
+- **A change made by another chat during a turn** now reaches the next resumed message: a script
+  wrote `people.md` after turn 1 had read it, while turn 1 was still running. Turn 2 re-read the
+  file and named Omar (2 of 2). On the old code, turn 2 didn't re-read the file and searched
+  Slack instead.
+- **Progress saves and removals show on the page** like memory saves (`✎ progress/p1.md: saved:
+  …`); a send now also removes its draft when the bot adds a greeting to it.
+
 What the rounds found:
 
 - **Harness bugs, not the bot:** links read with escaped slashes (a false 3/17); fake links shaped like

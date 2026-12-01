@@ -107,7 +107,7 @@ const memoryPath = (dir: string, file: string) => path.join(dir, path.basename(f
 // save, then a final message that only reported the save (testing.md, "hidden answer").
 const unseen = " The owner hasn't seen anything from this turn yet: the answer to what they asked still goes in your final message, in full.";
 
-export function memoryServer(dir: string, mode: string, emit: Emit) {
+export function memoryServer(dir: string, mode: string, emit: Emit, touched: Set<string>) {
   const tools = [
     tool(
       "remember",
@@ -118,6 +118,7 @@ export function memoryServer(dir: string, mode: string, emit: Emit) {
         const entry = `- ${new Date().toISOString().slice(0, 10)}: ${line.replace(/^- /, "")}`;
         if (!fs.existsSync(p)) fs.writeFileSync(p, `# ${path.basename(p, ".md")}\n`);
         fs.appendFileSync(p, `${entry}\n`);
+        touched.add(path.basename(p));
         emit({ type: "memory", action: "remember", file: path.basename(p), text: entry });
         return text(`saved to ${path.basename(p)}.${unseen}`);
       },
@@ -133,6 +134,7 @@ export function memoryServer(dir: string, mode: string, emit: Emit) {
         const count = body.split(old).length - 1;
         if (count !== 1) return fail(`"old" matched ${count} times; it must match exactly once`);
         fs.writeFileSync(p, body.replace(old, replacement).replace(/\n\n+/g, "\n"));
+        touched.add(path.basename(p));
         emit({ type: "memory", action: "edit", file: path.basename(p), text: replacement || `removed: ${old}` });
         return text(`updated ${path.basename(p)}.${unseen}`);
       },
@@ -160,7 +162,7 @@ const readProgress = (dir: string, id: string) => {
   return { about: first.replace(/^#\s*/, ""), text: rest.join("\n").trim() };
 };
 
-export function progressServer(dir: string) {
+export function progressServer(dir: string, emit: Emit, touched: Set<string>) {
   return createSdkMcpServer({
     name: "progress",
     alwaysLoad: true,
@@ -179,6 +181,8 @@ export function progressServer(dir: string) {
           const key = id ?? `p${Math.max(0, ...ids.map((k) => Number(k.slice(1)) || 0)) + 1}`;
           fs.mkdirSync(progressDir(dir), { recursive: true });
           fs.writeFileSync(progressFile(dir, key), `# ${about.replace(/\s+/g, " ").trim()}\n${body.trim()}\n`);
+          touched.add(`progress/${key}.md`);
+          emit({ type: "memory", action: "save", file: `progress/${key}.md`, text: `saved: ${about}`.replace(/\s+/g, " ").trim() });
           return text(`saved as ${key}`);
         },
       ),
@@ -194,7 +198,10 @@ export function progressServer(dir: string) {
         { id: z.string() },
         async ({ id }) => {
           if (!fs.existsSync(progressFile(dir, id))) return text(`${id} is already gone`);
+          const { about } = readProgress(dir, id);
           fs.rmSync(progressFile(dir, id));
+          touched.add(`progress/${path.basename(id, ".md")}.md`);
+          emit({ type: "memory", action: "removed", file: `progress/${path.basename(id, ".md")}.md`, text: `removed: ${about}` });
           return text(`dropped ${id}`);
         },
       ),
@@ -203,10 +210,19 @@ export function progressServer(dir: string) {
 }
 
 // A draft is done once its text has gone out: the send removes it, so the bot has nothing to remember.
-// Matched on the text the bot proposed, so a draft the owner edited on the card goes too.
+// Matched on the text the bot proposed, so a draft the owner edited on the card goes too, and so does
+// one the bot sent with a greeting added: the draft's text sits inside what went out.
 export function dropSentDraft(dir: string, proposed: string) {
-  const same = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
-  for (const id of progressIds(dir)) if (same(readProgress(dir, id).text, proposed)) fs.rmSync(progressFile(dir, id));
+  const norm = (a: string) => a.replace(/\s+/g, " ").trim();
+  const sent = norm(proposed);
+  const removed: { file: string; about: string }[] = [];
+  for (const id of progressIds(dir)) {
+    const { about, text: draft } = readProgress(dir, id);
+    if (!norm(draft) || !sent.includes(norm(draft))) continue;
+    fs.rmSync(progressFile(dir, id));
+    removed.push({ file: `progress/${id}.md`, about });
+  }
+  return removed;
 }
 
 // The index of unfinished work, given with memory at the start of a session.
@@ -242,9 +258,17 @@ export function ensureMemory(dir: string) {
   // Drafts saved before progress/ existed: one item each, so none is lost.
   const old = path.join(dir, "drafts.json");
   if (!fs.existsSync(old)) return;
+  let drafts: unknown;
+  try {
+    drafts = JSON.parse(fs.readFileSync(old, "utf8"));
+  } catch {
+    return;
+  }
+  if (!drafts || typeof drafts !== "object") return;
   fs.mkdirSync(progressDir(dir), { recursive: true });
-  for (const [id, d] of Object.entries<{ to: string; text: string }>(JSON.parse(fs.readFileSync(old, "utf8"))))
-    fs.writeFileSync(progressFile(dir, id), `# Draft for ${d.to}\n${d.text.trim()}\n`);
+  for (const [id, d] of Object.entries<any>(drafts))
+    if (typeof d?.text === "string" && !fs.existsSync(progressFile(dir, id)))
+      fs.writeFileSync(progressFile(dir, id), `# Draft for ${d.to}\n${d.text.trim()}\n`);
   fs.renameSync(old, `${old}.migrated`);
 }
 

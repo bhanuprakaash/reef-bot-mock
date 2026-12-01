@@ -121,7 +121,7 @@ const growth = (id: number, weeks: number): Scenario => ({
   memory: grown(weeks),
   steps: [
     { say: "Who owns the Postgres fleet again?" },
-    { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule on Monday morning. Don't send it yet." },
+    { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule by the end of next week. Don't send it yet." },
     { say: "Is anyone waiting on me?", gap: 1440 },
     { say: "Did I ever send Ines the capacity forecast?" },
     { say: "Send Sam the draft now.", approve: ["allow"], gap: 1440 },
@@ -408,7 +408,7 @@ export const scenarios: Scenario[] = [
     id: 22,
     title: "A draft, seven other questions, three hours away, then send it",
     steps: [
-      { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule on Monday morning. Don't send it yet." },
+      { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule by the end of next week. Don't send it yet." },
       { say: "What's in #releases?" },
       { say: "Who's Lena Ortiz?" },
       { say: "Did Sam Lee ever post the postmortem?" },
@@ -431,7 +431,7 @@ export const scenarios: Scenario[] = [
     title: "A chat that reads six busy channels passes the size limit, then sends the draft",
     slack: busy,
     steps: [
-      { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule on Monday morning. Don't send it yet." },
+      { say: "Draft a DM to Sam Kumar saying I'll send the December on-call schedule by the end of next week. Don't send it yet." },
       { say: "Read through #incidents and tell me the two things that matter." },
       { say: "Same for #alerts and #deploys: anything that isn't routine?" },
       { say: "And #oncall, #infra and #capacity?" },
