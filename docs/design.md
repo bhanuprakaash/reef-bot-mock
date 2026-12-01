@@ -202,6 +202,8 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
   after the reply in a silent pass (OpenClaw's flush, Letta, mem0, LangMem "background"). Our page
   already shows saves, yet `core.md` also asks for a line about them in the reply.
 - Bare mode with an API key for friends; our own Slack app.
+- Spend cap per run (issue 1, test plan item 25; the SDK's `maxBudgetUsd`): skipped by the owner,
+  2026-12-01.
 
 ## Roadmap
 

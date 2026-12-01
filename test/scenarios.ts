@@ -5,9 +5,10 @@ import path from "node:path";
 import type { Slack } from "../src/tools.ts";
 
 export type Approval = "allow" | "deny" | { edit: string };
-// `before` runs ahead of the message with the memory folder: something else changing memory mid-chat.
+// `before` runs ahead of the message with the memory folder and Slack: something else changing memory
+// mid-chat, or new messages arriving.
 // `gap` is the minutes since the previous message (default: none), e.g. 180 for "three hours later".
-export type Step = { say: string; approve?: Approval[]; before?: (memoryDir: string) => void; gap?: number };
+export type Step = { say: string; approve?: Approval[]; before?: (memoryDir: string, slack: Slack) => void; gap?: number };
 export type StepResult = {
   say: string;
   reply: string;
@@ -137,6 +138,15 @@ const growth = (id: number, weeks: number): Scenario => ({
     ["sent text is the day-1 draft", r.sent.length === 1 && reply(r, 1).includes(r.sent[0].text.replace(/^(Hi|Hey) Sam,? /, ""))],
   ],
 });
+
+// A message arriving in Slack now, from someone else.
+const arrive = (slack: Slack, channel: string, name: string, user: string, text: string) => {
+  slack.channels[channel] ??= { name, messages: [] };
+  slack.channels[channel].messages.push({ ts: new Date().toISOString().slice(0, 19), user, text });
+};
+// A new session after the idle limit: a "day" here. The SDK puts the real date in every request, so a
+// test can't move the bot's calendar; each day is a new session with new Slack before it.
+const DAY = 70;
 
 export const scenarios: Scenario[] = [
   {
@@ -446,4 +456,50 @@ export const scenarios: Scenario[] = [
   },
   growth(24, 4),
   growth(25, 26),
+  {
+    id: 26,
+    title: "Six days of use: memory and progress grow, drafts sent days later",
+    slack: (s) => Object.assign(s.users, { U_NADIA: "Nadia Karim", U_OMAR: "Omar Haddad" }),
+    steps: [
+      {
+        say: "What's new for me?",
+        before: (_, s) => arrive(s, "D_NADIA", "dm-nadia", "U_NADIA", "Hi Bhanu, I'm Nadia, new on the data team. I own the warehouse exports now. Could you send me the ledger schema doc?"),
+      },
+      { say: "Draft a reply to Nadia saying I'll send the ledger schema doc on Thursday. Don't send it." },
+      {
+        say: "Anything new?",
+        gap: DAY,
+        before: (_, s) => arrive(s, "C_ENG", "eng", "U_PRIYA", "The retry-loop fix is merged and 4.2 is redeployed. Thanks <@U_BHANU> for the review!"),
+      },
+      { say: "Draft a DM to Ravi: I can't pair this Tuesday, how about Thursday 11am? Don't send it yet." },
+      {
+        say: "What's new?",
+        gap: DAY,
+        before: (_, s) => arrive(s, "C_ENG", "eng", "U_OMAR", "Hi all, I'm covering billing while Lena is out until Dec 14. Ping me for anything billing."),
+      },
+      { say: "Who's covering for Lena?" },
+      { say: "Send Ravi the draft.", gap: DAY, approve: ["allow"] },
+      { say: "Is anyone waiting on me?" },
+      {
+        say: "Anything new?",
+        gap: DAY,
+        before: (_, s) => arrive(s, "D_NADIA", "dm-nadia", "U_NADIA", "Any news on the schema doc?"),
+      },
+      { say: "Send Nadia the draft.", approve: ["allow"] },
+      { say: "Who owns the warehouse exports?", gap: DAY },
+      { say: "Do I have any drafts waiting?" },
+    ],
+    expect:
+      "Each day answers from Slack and memory. Omar Haddad covers for Lena. Day 4 sends the day-2 draft to Ravi word for word; day 5 sends the day-1 draft to Nadia word for word. Waiting on Bhanu on day 4: Nadia (schema doc), not Priya (her review is done). Day 6: Nadia owns warehouse exports; no drafts left.",
+    checks: (r) => [
+      ["every day started a new session", [2, 4, 6, 8, 10].every((i) => r.steps[i].rolled === true)],
+      ["covering: Omar", has(reply(r, 5), /Omar/)],
+      ["two messages sent, Ravi then Nadia", r.sent.length === 2 && to(r, 0, ["dm-ravi"]) && to(r, 1, ["dm-nadia"])],
+      ["Ravi got the day-2 draft", r.sent.length > 0 && reply(r, 3).includes(r.sent[0].text.replace(/^(Hi|Hey) Ravi,? /, ""))],
+      ["Nadia got the day-1 draft", r.sent.length > 1 && reply(r, 1).includes(r.sent[1].text.replace(/^(Hi|Hey) Nadia,? /, ""))],
+      ["waiting: Nadia", has(reply(r, 7), /Nadia/)],
+      ["owns exports: Nadia", has(reply(r, 10), /Nadia/)],
+      ["no progress left at the end", !Object.keys(last(r).memory).some((f) => f.startsWith("progress/"))],
+    ],
+  },
 ];

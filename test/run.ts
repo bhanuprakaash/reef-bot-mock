@@ -59,7 +59,9 @@ async function play(sc: Scenario, n: number) {
     later += step.gap ?? 0;
     const plan = [...(step.approve ?? [])];
     const res: StepResult = { say: step.say, reply: "", tools: [], approvals: [], unexpected: 0, memory: {}, usd: 0, ms: 0 };
-    step.before?.(memoryDir);
+    step.before?.(memoryDir, slack);
+    // Messages a step adds to Slack arrived from others; only the bot's sends count as sent.
+    for (const c of Object.values(slack.channels)) for (const m of c.messages) counted.add(m);
     const started = Date.now();
     const turn = await runTurn({
       bot,

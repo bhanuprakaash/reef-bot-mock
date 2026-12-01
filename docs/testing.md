@@ -61,6 +61,9 @@ Only the cheap parts; commit gates and reviewer tuning are product work, not moc
 - Memory changed by something else between messages (21): a step's `before` hook edits the memory
   folder.
 - Rollover: after three hours away (22), and after passing the size limit with no time passing (23).
+- Six days of use (26): a new session each "day" (70 minutes apart: the SDK sends the real date,
+  so a test can't move the bot's calendar), new Slack messages before most days; two drafts made
+  on days 1 and 2 and sent on days 4 and 5, a loop closed by Slack, a new person.
 - Store growth (24, 25): three days, a new session each, on memory grown as after 4 and 26 weeks
   of daily use (people, loops, archive; three facts buried mid-file): a fact, open loops, the
   archive, and a day-1 draft sent on day 3.
@@ -300,6 +303,31 @@ which no held-out scenario does.
 - **Through the chat server:** a draft in one thread was saved as `progress/p1.md`; "send Sam the
   draft I saved" in a new thread (no shared chat) read p1, sent it word for word through the
   card, and the send removed p1 ($0.009 and $0.015).
+
+**Six days of use, 2026-12-01** (scenario 26, 12 messages over 6 sessions, 3 runs per mode, same
+progress store; logs not kept).
+
+| Day | Push: first message, day cost | On demand: first message, day cost | Memory + progress | Progress items |
+| --- | --- | --- | --- | --- |
+| 1 | 7.2k, $0.043 | 7.4k, $0.040 | 0.9 kB | 1 |
+| 2 | 7.2k, $0.038 | 7.2k, $0.039 | 1.1 kB | 2 |
+| 3 | 7.2k, $0.030 | 7.0k, $0.030 | 1.1 kB | 2 |
+| 4 | 5.8k, $0.030 | 5.6k, $0.029 | 0.9 kB | 1 |
+| 5 | 6.8k, $0.037 | 7.0k, $0.039 | 0.9 kB | 0 |
+| 6 | 5.6k, $0.019 | 5.3k, $0.022 | 0.9 kB | 0 |
+
+- **Passed 3/3 in both modes**; both drafts were read and sent word for word days later, and
+  `progress/` was empty at the end.
+- **Memory hardly grows when the bot writes it itself:** about 1 kB after six days, and it shrinks
+  when a loop closes and a send drops its draft. Push and on-demand cost the same ($0.197,
+  $0.199 per chat). The bot saved no person (`people.md` stayed empty; Nadia and Omar were
+  answered from Slack) and wrote one promise twice in `loops.md` (the "tidy memory" run's job).
+- **So growth is the open number.** 24 and 25 assume 8 people and 15 archive lines a week; this run
+  wrote far less, but on 2 messages a day, not real use. The real rate needs the real Slack week
+  (issue 1, item 28), which can't run in a cloud session. The on-demand design costs nothing
+  extra at today's size and holds a run's start flat if memory does grow.
+- **Harness fix:** messages added in the same minute shared a fake link (the judge caught three
+  replies citing one link). New messages and sends now carry seconds.
 
 What the rounds found:
 

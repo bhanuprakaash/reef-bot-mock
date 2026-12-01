@@ -89,7 +89,8 @@ export function slackServer(slack: Slack, owner: string) {
           const hit = find(channel);
           if (!hit) return fail(`channel_not_found: ${channel}`);
           const [id, c] = hit;
-          const ts = new Date().toISOString().slice(0, 16);
+          // To the second: two messages in one minute must not share a link.
+          const ts = new Date().toISOString().slice(0, 19);
           c.messages.push({ ts, user: owner, text: body, ...(reply_to ? { thread: reply_to } : {}) });
           return text({ ok: true, channel: c.name, ts, sent_text: body, link: link(id, ts) });
         },
