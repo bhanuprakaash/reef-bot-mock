@@ -100,6 +100,7 @@ async function run(runId: string, rows: { id: number; payload: string }[]) {
   broadcast({ type: "run_start", run_id: runId, events: rows.map((r) => r.id) });
   const started = Date.now();
   let reply = "";
+  let committed: { ids: string[]; text: string; meta: Record<string, number> } | undefined;
   const emit: Emit = (e) => {
     if (e.type === "text") reply += e.text;
     if (e.type === "tool") broadcast({ type: "status", text: sentence(String(e.name), e.input) });
@@ -144,16 +145,18 @@ async function run(runId: string, rows: { id: number; payload: string }[]) {
       if (changes !== rows.length) throw new Error(`committed ${changes} of ${rows.length} events`);
     });
     if (sessionId) session = { id: sessionId, usd: result.total_cost_usd };
-    cards.markHeard(store, ids);
-    broadcast({ type: "commit", run_id: runId, reply: text, ...meta });
+    committed = { ids, text, meta };
   } catch (err) {
     session = undefined;
     const error = abort.signal.aborted ? "stopped" : err instanceof Error ? err.message : String(err);
-    db.prepare("UPDATE events SET status = 'failed', error = ?, updated_at = ? WHERE run_id = ?").run(error, Date.now(), runId);
+    db.prepare("UPDATE events SET status = 'failed', error = ?, updated_at = ? WHERE run_id = ? AND status = 'running'").run(error, Date.now(), runId);
     broadcast({ type: "failed", run_id: runId, error });
   } finally {
     current = undefined;
   }
+  if (!committed) return;
+  cards.markHeard(store, committed.ids);
+  broadcast({ type: "commit", run_id: runId, reply: committed.text, ...committed.meta });
 }
 
 function snapshot() {
