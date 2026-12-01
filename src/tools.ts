@@ -176,15 +176,29 @@ export function draftsServer(dir: string) {
           return text(`saved as ${key}`);
         },
       ),
-      tool("discard_draft", "Remove a saved draft once it's sent or no longer wanted.", { id: z.string() }, async ({ id }) => {
-        const drafts = loadDrafts(dir);
-        if (!drafts[id]) return fail(`no draft ${id}`);
-        delete drafts[id];
-        save(drafts);
-        return text(`discarded ${id}`);
-      }),
+      tool(
+        "discard_draft",
+        "Remove a saved draft the owner no longer wants. A draft that was sent is removed for you.",
+        { id: z.string() },
+        async ({ id }) => {
+          const drafts = loadDrafts(dir);
+          if (!drafts[id]) return text(`${id} is already gone`);
+          delete drafts[id];
+          save(drafts);
+          return text(`discarded ${id}`);
+        },
+      ),
     ],
   });
+}
+
+// A draft is done once its text has gone out: the send removes it, so the bot has nothing to remember.
+// Matched on the text the bot proposed, so a draft the owner edited on the card goes too.
+export function dropSentDraft(dir: string, proposed: string) {
+  const same = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
+  const drafts = loadDrafts(dir);
+  const kept = Object.fromEntries(Object.entries(drafts).filter(([, d]) => !same(d.text, proposed)));
+  if (Object.keys(kept).length !== Object.keys(drafts).length) fs.writeFileSync(draftsFile(dir), JSON.stringify(kept, null, 2));
 }
 
 // Saved drafts, shown with memory at the start of a session.

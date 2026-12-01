@@ -87,7 +87,7 @@ session lasts only for a burst of it.
   one); with it 22 and 115–117 pass 12 of 12. The rule lives in the tool's description, not
   `core.md`, because tool how-to belongs with the tool. Not because of scenario 4: it loses its
   answer to a progress update as often without the store (2 of 5) as with it (4 of 8).
-  Open: a sent draft isn't always discarded (1 of 3 runs of 117), so the send should remove it.
+  A successful send removes its draft; the bot only discards one the owner drops.
 - **A card is only shown for a send that can go.** The channel is checked before the approval
   card, so the owner never approves a send that then fails.
 - **Memory follows the stores too:** when memory or drafts change while a session sits idle (a
@@ -167,13 +167,13 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
   is left follows a large read. To end it: memory writes move to a silent pass after the reply
   (OpenClaw, Letta, mem0 do this), at one more model call per message. A Slack brief posts only
   the final message, so decide before routines.
-- Drafts store, maybe too much (2026-12-01). No product we found keeps a drafts store with save
-  and discard tools. A draft is the text in the conversation, the pending send on a card (LangGraph,
-  OpenAI Agents SDK and Claude's deferred tool call all persist the exact tool input), or a real
-  draft in the destination app (Gmail). Ours exists only because a rollover drops chat older than 5
-  exchanges. Candidate to replace it: the chat log is the record, so give the bot a tool to read
-  earlier messages of this chat; that covers drafts and every other old reference, with nothing for
-  the bot to remember to save or discard.
+- Drafts store, kept (2026-12-01). No product we found has save and discard tools for drafts,
+  but the always-on post keeps half-done work in files the same way: an index loaded every run,
+  each file read when needed. Ours loads draft text in full, because a draft is as short as its
+  index line. When half-done tasks arrive: one `progress/` folder for both, index every run, small
+  files shown in full, large ones read on demand. Also then: Send / Edit / Discard buttons on the
+  draft, carrying its id (with approvals as events). Not planned: a chat-history search tool; no
+  test has needed it.
 - Memory writes, what others do (2026-12-01): either in the turn with the save shown as a notice
   in the UI, so the reply needn't mention it (ChatGPT, Claude Code, Anthropic's memory tool), or
   after the reply in a silent pass (OpenClaw's flush, Letta, mem0, LangMem "background"). Our page

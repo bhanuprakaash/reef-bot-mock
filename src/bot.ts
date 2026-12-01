@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { query, type PermissionResult } from "@anthropic-ai/claude-agent-sdk";
-import { draftsBlock, draftsServer, findChannel, knownBlock, memoryServer, slackServer, type Slack } from "./tools.ts";
+import { draftsBlock, draftsServer, dropSentDraft, findChannel, knownBlock, memoryServer, slackServer, type Slack } from "./tools.ts";
 
 export type Bot = { name: string; owner: string; slackUser: string; model: string; effort: string; memoryMode: string };
 export type Emit = (e: Record<string, unknown>) => void;
@@ -102,6 +102,7 @@ export async function runTurn(t: Turn) {
       : last?.memory !== memory
         ? `<known>\nMemory changed since you last saw it. This copy replaces the earlier one:\n${memory}\n</known>\n\n`
         : "";
+  const proposed = new Map<string, string>(); // send's tool call id -> the text the bot proposed
   const run = query({
     prompt: known + recent + t.prompt,
     options: {
@@ -130,13 +131,14 @@ export async function runTurn(t: Turn) {
       },
       resume,
       includePartialMessages: true,
-      canUseTool: async (name, input) => {
+      canUseTool: async (name, input, { toolUseID }) => {
         if (real && name.startsWith("mcp__slack__") && !slackReads.has(name))
           return { behavior: "deny", message: "Slack is read-only in this test." };
         if (!needsApproval.has(name)) return { behavior: "allow", updatedInput: input };
         // A card is only for a send that can go: the owner shouldn't approve one that then fails.
         if (!real && !findChannel(t.slack!, String(input.channel)))
           return { behavior: "deny", message: `channel_not_found: ${input.channel}. Look it up with list_channels.` };
+        proposed.set(toolUseID, String(input.text));
         return t.approve(name.replace(/^mcp__\w+__/, ""), input);
       },
     },
@@ -159,6 +161,9 @@ export async function runTurn(t: Turn) {
         if (b.type === "tool_use") t.emit({ type: "tool", name: b.name.replace(/^mcp__/, "").replace("__", "."), input: b.input });
         // Progress updates (thinking display "updates"): the model treats them as seen, so show them.
         else if (b.type === "thinking" && b.thinking) t.emit({ type: "update", text: b.thinking });
+    if (m.type === "user" && Array.isArray(m.message.content))
+      for (const b of m.message.content)
+        if (b.type === "tool_result" && !b.is_error && proposed.has(b.tool_use_id)) dropSentDraft(t.memoryDir, proposed.get(b.tool_use_id)!);
     if (m.type === "result") result = m;
   }
   // After the turn, so the bot's own saves (already in the session as tool calls) aren't sent again.

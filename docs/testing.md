@@ -228,6 +228,13 @@ save as it happens, so the reply stays the answer. Same count as above:
   "I've covered the two things that matter in my message above": the bot takes its own thinking
   for a message the owner saw. Wording won't end that; see Open in [design.md](design.md).
 
+**A send removes its draft, 2026-12-01.** Before, the bot had to call `discard_draft` after a
+send, and a sent draft stayed in the store in 10 of 101 runs that saved and sent one. Now the
+server removes the draft when the send succeeds, matched on the text the bot proposed (so a draft
+edited on the card goes too): 0 of 27. Draft and send scenarios (10, 12, 18, 19, 22, 107, 111,
+114–117), 3 runs: 33/33. The bot still calls `discard_draft` out of habit; it is told the draft
+is already gone.
+
 **Size limit, 2026-12-01** (scenario 23: a draft, then six busy channels read in three messages,
 four more questions, then "send the draft"; no time passes; 3 runs at each limit).
 
