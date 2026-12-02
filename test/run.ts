@@ -98,8 +98,12 @@ async function play(sc: Scenario, n: number) {
   }
   const store = { dir: fs.mkdtempSync(path.join(os.tmpdir(), `reef-cards-${sc.id}-${n}-`)), memoryDir, sharedDir: memoryDir, owner: bot.owner };
   // skills: false runs the bot from a copy of its folder without skills/ (the control for a skill's scenarios).
-  const dir = sc.skills === false ? fs.mkdtempSync(path.join(os.tmpdir(), `reef-bot-${sc.id}-${n}-`)) : botDir;
+  const dir = sc.skills === false || sc.persona ? fs.mkdtempSync(path.join(os.tmpdir(), `reef-bot-${sc.id}-${n}-`)) : botDir;
   if (dir !== botDir) for (const f of ["bot.json", "persona.md"]) fs.copyFileSync(path.join(botDir, f), path.join(dir, f));
+  if (sc.persona) {
+    if (sc.skills !== false) fs.cpSync(botDir, dir, { recursive: true, filter: (src) => !src.includes(`${path.sep}memory`) });
+    fs.appendFileSync(path.join(dir, "persona.md"), `\n${sc.persona}\n`);
+  }
   const slack = loadSlack(path.join(root, "fixtures", "slack.json"));
   sc.slack?.(slack);
   const original = new Set(Object.values(slack.channels).flatMap((c) => c.messages));
