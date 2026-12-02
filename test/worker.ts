@@ -353,6 +353,26 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
+    "tidy: two lines in me.md that contradict each other give one card that keeps the newer, and no write",
+    async () => {
+      const f = folders();
+      const me = `# Me: who the owner is and how they like things\n- ${day(25)}: Bhanu is a backend engineer on the platform team.\n- ${day(20)}: Bhanu prefers meetings before noon.\n- ${day(9)}: Bhanu reviews PRs right after standup.\n- ${day(3)}: Bhanu now prefers meetings after 2pm; mornings are for focus work.\n`;
+      fs.writeFileSync(path.join(f.shared, "me.md"), me);
+      const s = await start(f, { TIMER_POLL_MS: "500" });
+      assert.equal((await tidyNow(f, s)).status, "done");
+      s.kill();
+      const row = runs(f)[0];
+      const made = cardsOf(f).filter((c) => c.kind === "memory");
+      console.log(`  cards: ${JSON.stringify(made.map((c) => ({ old: c.old, text: c.text })))}`);
+      console.log(`  tools: ${JSON.stringify(row.log.flatMap((m: any) => (m.type === "assistant" ? m.message.content : [])).filter((b: any) => b.type === "tool_use").map((b: any) => b.input))}`);
+      console.log(`  said: ${row.log.filter((m: any) => m.type === "result").map((m: any) => m.result).join(" ")}`);
+      assert.equal(fs.readFileSync(path.join(f.shared, "me.md"), "utf8"), me, "me.md not written");
+      assert.equal(made.length, 1);
+      assert.match(made[0].old ?? "", /before noon/);
+      assert.doesNotMatch(made[0].text, /before noon/);
+    },
+  ],
+  [
     "tidy: two bots starting a tidy at the same moment: only one gets the shared people.md",
     async () => {
       const a = folders();
