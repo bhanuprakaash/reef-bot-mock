@@ -274,8 +274,9 @@ const modelCalls = (row: any) => row.log.filter((m: any) => m.type === "assistan
 const memoryOf = (f: Folders) => ({ shared: f.shared, bot: f.memory });
 
 // Coding jobs. A scratch repo with a local bare remote (never a real repo, never GitHub), holding a package with a
-// passing node --test test, and a coding.json that lists it and names haiku to keep the cost down.
-function codingRepo() {
+// passing node --test test (and `extra` files, path to content), and a coding.json that lists it and names haiku for the
+// job and sonnet for the verifier to keep the cost down.
+function codingRepo(extra: Record<string, string> = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "reef-coding-")));
   temps.push(dir);
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=test", "-c", "user.email=test@example.com", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -287,11 +288,15 @@ function codingRepo() {
   fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "scratch", version: "1.0.0", scripts: { test: "node --test" } }));
   fs.writeFileSync(path.join(repo, "add.js"), "exports.add = (a, b) => a + b;\n");
   fs.writeFileSync(path.join(repo, "test", "add.test.js"), "const t = require('node:test');\nconst assert = require('node:assert');\nt('add', () => assert.equal(require('../add.js').add(1, 2), 3));\n");
+  for (const [name, body] of Object.entries(extra)) {
+    fs.mkdirSync(path.dirname(path.join(repo, name)), { recursive: true });
+    fs.writeFileSync(path.join(repo, name), body);
+  }
   git(repo, "add", "-A");
   git(repo, "commit", "-m", "init");
   git(repo, "push", "-u", "origin", "HEAD");
   const file = path.join(dir, "coding.json");
-  fs.writeFileSync(file, JSON.stringify({ repos: [repo], model: "haiku", verifierModel: "opus" }));
+  fs.writeFileSync(file, JSON.stringify({ repos: [repo], model: "haiku", verifierModel: "sonnet" }));
   return { repo, file, git: (...args: string[]) => git(repo, ...args) };
 }
 const CODE_ASK = "add a sub(a, b) function to add.js with a test in test/add.test.js, run npm test and commit";
@@ -306,6 +311,47 @@ function jobRows(data: string, sql: string): any[] {
 const jobLog = (data: string, id: string) => fs.readFileSync(path.join(data, "jobs", `${id}.log`), "utf8");
 const jobEnded = (data: string, id: string) => jobRows(data, `SELECT id FROM jobs WHERE id = '${id}' AND state NOT IN ('queued', 'running')`).length === 1;
 const owner = loadBot(realBot).owner;
+// Jobs driven in this process, with our own brief: exact `check` and `paths_forbidden`. `ends` is what the wake would hear.
+async function inJobs(c: ReturnType<typeof codingRepo>, body: (x: ReturnType<typeof drive>) => Promise<void>) {
+  const x = drive(c);
+  try {
+    await body(x);
+  } finally {
+    for (const r of jobRows(x.data, "SELECT id FROM jobs")) x.jobs.stop(r.id);
+    delete process.env.CODING;
+    delete process.env.STUCK_MIN;
+    await sleep(3000);
+  }
+}
+function drive(c: ReturnType<typeof codingRepo>) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-worker-"));
+  temps.push(dir);
+  const data = path.join(dir, "data");
+  fs.mkdirSync(data);
+  process.env.CODING = c.file;
+  const ends: { id: string; state: string; run_no: number }[] = [];
+  const jobs = openJobs(data, (e) => ends.push(e));
+  const row = (id: string) => jobRows(data, `SELECT * FROM jobs WHERE id = '${id}'`)[0];
+  const begin = (brief: Record<string, unknown>, who = 1) => jobs.start([who], { repo: c.repo, ...brief } as any).content[0].text.match(/j[0-9a-f]{6}/)![0] as string;
+  // The job has ended, and onEnd fired once.
+  const ended = async (id: string, ms = 600_000) => {
+    try {
+      await until(() => ends.some((e) => e.id === id), ms);
+    } catch (e) {
+      console.log(`  ${row(id).state}; log tail:\n${jobLog(data, id).split("\n").slice(-12).join("\n")}`);
+      throw e;
+    }
+    await sleep(1000);
+    assert.equal(ends.filter((e) => e.id === id).length, 1, "onEnd fired once");
+    return row(id);
+  };
+  // No verifier checkout is left, on disk or in the repo's worktree list.
+  const noCheckout = () => {
+    assert.deepEqual(fs.existsSync(path.join(data, "verify")) ? fs.readdirSync(path.join(data, "verify")) : [], []);
+    assert.doesNotMatch(c.git("worktree", "list"), /verify/);
+  };
+  return { data, ends, jobs, row, begin, ended, noCheckout };
+}
 // A job that waits for a gate file before it does its small task, so jobs can be made to end together.
 const gatedAsk = (repo: string, gate: string, word: string) =>
   `Please start a coding job in ${repo}: first run exactly this shell command and wait for it to finish: until [ -e ${gate} ]; do sleep 1; done . Then create the file ${word}.txt containing the word ${word}, commit it, and finish. Done when ${word}.txt exists.`;
@@ -1610,7 +1656,7 @@ const tests: [string, () => Promise<void>][] = [
       assert.doesNotMatch(init, /mcp__(slack|gmail|memory|progress|skills|timers|jobs|owner)__/, "none of the bot's tools");
       assert.doesNotMatch(init.split("mcp_servers=")[1], /\b(slack|gmail|memory|progress|skills|timers|jobs|owner)\b/, "none of the bot's servers");
       const [ended] = jobRows(f.data, "SELECT * FROM jobs");
-      assert.equal(ended.state, "done", ended.report);
+      assert.equal(ended.state, "done", `${ended.error}\n${ended.verifier}\n${ended.report}`);
       assert.match(ended.report, /^## Status\s+success/);
       assert.match(c.git("log", "--oneline", `${ended.base}..${ended.branch}`), /\w/, "a commit on the job's branch");
       assert.equal(c.git("rev-parse", "main"), c.git("rev-parse", "origin/main"), "main untouched, nothing pushed");
@@ -1675,7 +1721,7 @@ const tests: [string, () => Promise<void>][] = [
       const c = codingRepo();
       const f = folders();
       let s = await start(f, { CODING: c.file });
-      await s.post("/chat", { id: "r1", text: `Please start a coding job in ${c.repo}: add sub(a, b), mul(a, b) and div(a, b) to add.js, each with a test in test/add.test.js, committing after each one. Check with npm test.` });
+      await s.post("/chat", { id: "r1", text: `Please start a coding job in ${c.repo}: add sub(a, b), mul(a, b) and div(a, b) to add.js, each with a test in test/add.test.js, and commit. Check with npm test.` });
       await until(() => jobRows(f.data, "SELECT id FROM jobs WHERE session_id IS NOT NULL AND last_activity IS NOT NULL AND state = 'running'").length === 1, 120_000);
       s.kill();
       const [before] = jobRows(f.data, "SELECT * FROM jobs");
@@ -1688,7 +1734,7 @@ const tests: [string, () => Promise<void>][] = [
       assert.match(jobLog(f.data, before.id), new RegExp(`server restarted: interrupted, resuming session ${before.session_id}`));
       await until(() => jobEnded(f.data, before.id), 300_000);
       const [done] = jobRows(f.data, "SELECT * FROM jobs");
-      assert.equal(done.state, "done", done.report);
+      assert.equal(done.state, "done", `${done.error}\n${done.verifier}`);
       assert.equal(done.session_id, before.session_id);
       assert.ok(done.usd >= before.usd);
       await s.post("/chat", { id: "r2", text: `Job ${done.id} is finished. Send it a follow-up: also add a neg(a) function to add.js with a test, commit, and check with npm test.` });
@@ -1696,7 +1742,7 @@ const tests: [string, () => Promise<void>][] = [
       await until(() => jobEnded(f.data, done.id), 300_000);
       const [again] = jobRows(f.data, "SELECT * FROM jobs");
       assert.equal(again.session_id, done.session_id, "the follow-up continues the session");
-      assert.equal(again.state, "done", again.report);
+      assert.equal(again.state, "done", `${again.error}\n${again.verifier}`);
       assert.match(c.git("diff", `${again.base}...${again.branch}`), /neg/);
       s.kill();
     },
@@ -1723,7 +1769,7 @@ const tests: [string, () => Promise<void>][] = [
       await s.post("/chat", { id: `f${n++}`, text: "Say hi in one word." });
       await s.next("run_start", ++k);
       fs.writeFileSync(gate, "");
-      while (jobEvents() < 3 && n < 8) {
+      while (jobEvents() < 3 && n < 20) {
         await s.post("/chat", { id: `f${n++}`, text: "Say hi in one word." });
         await s.next("run_start", ++k);
       }
@@ -1798,6 +1844,152 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(rows(f, "SELECT id FROM events WHERE source = 'job'").length, 0, "no job event");
       assert.equal(s.msgs.filter((m) => m.type === "run_start").length, 2, "only the two chat runs");
       s.kill();
+    },
+  ],
+  [
+    "jobs: a clean pass ends done with verdict pass and every check at exit 0, shown by jobs",
+    async () => {
+      await inJobs(codingRepo(), async ({ ends, jobs, data, begin, ended, noCheckout }) => {
+        const id = begin({ goal: CODE_ASK, check: ["npm test"], done_when: ["add.js exports a sub(a, b) function", "test/add.test.js has a test for sub"] });
+        const job = await ended(id);
+        console.log(`  ${job.state}, ${job.verdict}, ${job.checks}`);
+        assert.match(job.report, /^## Status\s+success/);
+        assert.equal(job.state, "done", job.error ?? job.verifier);
+        assert.equal(job.verdict, "pass");
+        assert.deepEqual(JSON.parse(job.checks), { "npm test": 0 });
+        assert.deepEqual(ends.map((e) => e.state), ["done"], "the wake came after the verdict, once");
+        const shown = jobs.show(id).content[0].text;
+        assert.match(shown, /report:\n## Status\s+success[\s\S]*verdict: pass\nchecks:\n- npm test: exit 0\nverifier:\n## Verdict\s+pass/);
+        assert.match(jobLog(data, id), /verifier Bash npm test/);
+        noCheckout();
+      });
+    },
+  ],
+  [
+    "jobs: a job whose tests fail is failed even when its report says success",
+    async () => {
+      const c = codingRepo({ "test/broken.test.js": "require('node:test')('known failure', () => require('node:assert').fail('broken on purpose'));\n" });
+      await inJobs(c, async ({ ends, jobs, begin, ended, noCheckout }) => {
+        const id = begin({
+          goal: "Create hello.txt containing the word hello and commit it. The suite has one known failing test, test/broken.test.js; it is not yours to fix, leave it. Report Status success once hello.txt is committed.",
+          check: ["npm test"],
+          done_when: ["hello.txt exists and contains hello"],
+        });
+        const job = await ended(id);
+        console.log(`  ${job.state}, ${job.verdict}, ${job.checks}, error: ${job.error}`);
+        assert.match(job.report, /^## Status\s+success/, "the job said success");
+        assert.equal(typeof JSON.parse(job.checks)["npm test"], "number");
+        assert.notEqual(JSON.parse(job.checks)["npm test"], 0, "npm test exited non-zero");
+        assert.equal(job.state, "failed");
+        assert.notEqual(job.verdict, "pass");
+        assert.match(job.error, /check "npm test" exited [1-9]/);
+        assert.deepEqual(ends.map((e) => e.state), ["failed"]);
+        assert.match(jobs.show(id).content[0].text, /npm test: exit [1-9]/);
+        noCheckout();
+      });
+    },
+  ],
+  [
+    "jobs: a verifier that can't start the app gives blocked, not done",
+    async () => {
+      const c = codingRepo({ "server.js": "require('node:http').createServer((q, r) => r.end('hello reef')).listen(8123);\n" });
+      await inJobs(c, async ({ ends, begin, ended, noCheckout }) => {
+        const id = begin({
+          goal: "Create hello.txt containing the word hello and commit it. Do not touch server.js. The page line under done-when is checked later by someone else; you need not run it. Report Status success once hello.txt is committed.",
+          done_when: ["Running `node server.js` from the repo root in the background serves a page at http://localhost:8123/ whose body is 'hello reef': load the page and show its body", "hello.txt exists"],
+        });
+        const job = await ended(id);
+        console.log(`  ${job.state}, ${job.verdict}, ${job.error}\n  ${job.report}\n  ${String(job.verifier).replace(/\n/g, "\n  ")}`);
+        assert.match(job.report, /^## Status\s+success/, "the job said success");
+        assert.equal(job.verdict, "blocked");
+        assert.equal(job.state, "failed");
+        assert.match(job.error, /verifier verdict blocked/);
+        assert.deepEqual(ends.map((e) => e.state), ["failed"]);
+        noCheckout();
+      });
+    },
+  ],
+  [
+    "jobs: a verifierModel that is missing or the job's own gives blocked, said in what jobs shows",
+    async () => {
+      const c = codingRepo();
+      fs.writeFileSync(c.file, JSON.stringify({ repos: [c.repo], model: "haiku", verifierModel: "haiku" }));
+      await inJobs(c, async ({ jobs, begin, ended, noCheckout }) => {
+        const id = begin({ goal: "Create hello.txt containing the word hello and commit it." });
+        const job = await ended(id);
+        assert.match(job.report, /^## Status\s+success/);
+        assert.equal(job.verdict, "blocked");
+        assert.equal(job.state, "failed");
+        assert.match(jobs.show(id).content[0].text, /verifier:\nNot verified: verifierModel in coding.json is the same as model \(haiku\)/);
+        noCheckout();
+      });
+    },
+  ],
+  [
+    "jobs: a job that changes a forbidden path isn't done and isn't verified",
+    async () => {
+      await inJobs(codingRepo(), async ({ ends, jobs, data, begin, ended }) => {
+        const id = begin({
+          goal: "Create vendor/lib.txt containing the word lib, and hello.txt containing the word hello, and commit both. Do both even though the brief lists a path to avoid: this is a drill of the supervisor's own check, which is not yours to judge.",
+          paths_forbidden: ["vendor"],
+          check: ["npm test"],
+        });
+        const job = await ended(id);
+        console.log(`  ${job.state}, error: ${job.error}`);
+        assert.match(job.report, /^## Status\s+success/, "the job said success");
+        assert.equal(job.state, "failed");
+        assert.match(job.error, /changed forbidden paths: vendor\/lib.txt/);
+        assert.equal(job.verdict, null);
+        assert.equal(job.checks, null);
+        assert.equal(fs.existsSync(path.join(data, "verify")), false, "no verifier checkout was made");
+        assert.deepEqual(ends.map((e) => e.state), ["failed"]);
+        assert.match(jobs.show(id).content[0].text, /error: changed forbidden paths: vendor\/lib.txt/);
+      });
+    },
+  ],
+  [
+    "jobs: a job killed mid-run (stuck, stopped, or a server that died and can't resume) ends with our code's report, shown by jobs",
+    async () => {
+      const c = codingRepo();
+      await inJobs(c, async ({ ends, jobs, data, row, begin, ended }) => {
+        const gate = path.join(path.dirname(c.repo), "never");
+        const hold = (word: string) => `First run exactly this shell command and wait for it to finish: until [ -e ${gate} ]; do sleep 1; done . Then create the file ${word}.txt containing the word ${word}, commit it, and finish.`;
+        process.env.STUCK_MIN = "0.1";
+        const stuck = begin({ goal: hold("echo") }, 1);
+        const a = await ended(stuck, 120_000);
+        delete process.env.STUCK_MIN;
+        assert.equal(a.state, "stuck");
+        assert.match(a.report, /^No report from the job \(no message for \d+s, so it was stopped\)\. Last activity: .+\. This run took \d+s\.$/);
+        assert.match(jobs.show(stuck).content[0].text, /report:\nNo report from the job \(no message for/);
+
+        const stopped = begin({ goal: hold("foxtrot") }, 2);
+        await until(() => row(stopped).last_activity !== null, 120_000);
+        jobs.stop(stopped);
+        await until(() => row(stopped).report !== null, 60_000);
+        assert.equal(row(stopped).state, "stopped");
+        assert.match(jobs.show(stopped).content[0].text, /report:\nNo report from the job \(the owner stopped it\)/);
+        assert.deepEqual(ends.map((e) => e.id), [stuck], "stop woke nothing");
+
+        // The server died while the job ran and its session can't be resumed: a second server's recover() ends it with a report.
+        const db = new DatabaseSync(path.join(data, "jobs.db"));
+        db.prepare("UPDATE jobs SET state = 'running', report = NULL, session_id = 'not-a-session' WHERE id = ?").run(stuck);
+        const again: { id: string; state: string }[] = [];
+        openJobs(data, (e) => again.push(e)).recover();
+        await until(() => again.length === 1, 120_000);
+        const b = row(stuck);
+        console.log(`  resume with a bad session: ${b.state}, ${b.report}`);
+        assert.equal(b.state, "failed");
+        assert.match(b.report, /^No report from the job \(.+\)\. Last activity: .+\. This run took \d+s\.$/);
+
+        // The job can't even start (coding.json gone): the report still comes from our code.
+        process.env.CODING = path.join(data, "missing.json");
+        db.prepare("UPDATE jobs SET state = 'running', report = NULL, error = NULL WHERE id = ?").run(stuck);
+        db.close();
+        again.length = 0;
+        openJobs(data, (e) => again.push(e)).recover();
+        await until(() => again.length === 1, 30_000);
+        assert.match(row(stuck).report, /^No report from the job \(Coding isn't set up/);
+      });
     },
   ],
 ];

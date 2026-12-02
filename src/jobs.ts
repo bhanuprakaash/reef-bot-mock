@@ -12,7 +12,7 @@ const root = path.join(import.meta.dirname, "..");
 const maxRunning = 3;
 
 // coding.json, one file for every bot: { "repos": ["/abs/path"], "model": "sonnet", "verifierModel": "opus" }.
-type Coding = { repos: string[]; model: string };
+type Coding = { repos: string[]; model: string; verifierModel?: string };
 const codingFile = () => process.env.CODING ?? path.join(root, "coding.json");
 const loadCoding = (): Coding | undefined => (fs.existsSync(codingFile()) ? JSON.parse(fs.readFileSync(codingFile(), "utf8")) : undefined);
 const notSetUp = `Coding isn't set up: there is no coding.json (${codingFile()}) listing the repos a job may use and its model.`;
@@ -37,7 +37,7 @@ type Brief = z.infer<z.ZodObject<typeof briefShape>>;
 
 type Job = {
   id: string; start_key: string; brief: string; repo: string; state: string; session_id: string | null; worktree: string; branch: string; base: string;
-  run_no: number; usd: number; last_activity: string | null; report: string | null; error: string | null; created_at: number; updated_at: number; last_event_at: number;
+  run_no: number; usd: number; last_activity: string | null; report: string | null; error: string | null; verdict: string | null; checks: string | null; verifier: string | null; created_at: number; updated_at: number; last_event_at: number;
 };
 
 const reportRule =
@@ -61,7 +61,7 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
     CREATE TABLE IF NOT EXISTS jobs (
       id TEXT PRIMARY KEY, start_key TEXT UNIQUE NOT NULL, brief TEXT NOT NULL, repo TEXT NOT NULL, state TEXT NOT NULL, session_id TEXT,
       worktree TEXT NOT NULL, branch TEXT NOT NULL, base TEXT NOT NULL, run_no INTEGER NOT NULL DEFAULT 1, usd REAL NOT NULL DEFAULT 0,
-      last_activity TEXT, report TEXT, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_event_at INTEGER NOT NULL
+      last_activity TEXT, report TEXT, error TEXT, verdict TEXT, checks TEXT, verifier TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_event_at INTEGER NOT NULL
     );
   `);
   fs.mkdirSync(path.join(dataDir, "jobs"), { recursive: true });
@@ -92,13 +92,147 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
     for (const j of db.prepare("SELECT * FROM jobs WHERE state = 'queued' ORDER BY created_at, rowid LIMIT ?").all(Math.max(0, maxRunning - running())) as Job[]) launch(j, prompt(j));
   }
 
+  const noReport = (id: string, why: string, ms: number) => `No report from the job (${why}). Last activity: ${get(id)!.last_activity ?? "none"}. This run took ${age(ms)}.`;
+
+  // The job's session and the verifier's: the same sandbox, settings and permission callback.
+  const sessionOptions = (cwd: string, model: string, abortController: AbortController) => {
+    const H = os.homedir();
+    return {
+      cwd,
+      model,
+      abortController,
+      settingSources: ["user", "project", "local"] as ("user" | "project" | "local")[],
+      permissionMode: "acceptEdits" as const,
+      env: { PATH: process.env.PATH, HOME: H, USER: process.env.USER, npm_config_cache: `/tmp/claude-${process.getuid!()}/npm-cache` },
+      sandbox: {
+        enabled: true,
+        failIfUnavailable: true,
+        allowUnsandboxedCommands: false,
+        autoAllowBashIfSandboxed: true,
+        network: { deniedDomains: ["github.com", "*.github.com", "api.github.com", "*.githubusercontent.com", "ghcr.io"] },
+        credentials: {
+          files: [`${H}/.ssh`, `${H}/.config/gh`, `${H}/.git-credentials`].map((p) => ({ path: p, mode: "deny" as const })),
+          envVars: ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN"].map((name) => ({ name, mode: "deny" as const })),
+        },
+      },
+      settings: {
+        disableAllHooks: true,
+        autoMemoryEnabled: false,
+        disableClaudeAiConnectors: true,
+        enabledPlugins: { "slack@anthropic-plugin-directory": false, "github@synced": false },
+      },
+      // Only the owner's allowlisted host: the keychain's GitHub token is readable inside the sandbox.
+      canUseTool: async (name: string, input: Record<string, unknown>) =>
+        name === "Skill" || (name === "SandboxNetworkAccess" && input.host === "registry.npmjs.org")
+          ? { behavior: "allow" as const, updatedInput: input }
+          : { behavior: "deny" as const, message: "Not allowed in a coding job." },
+    };
+  };
+
+  // The files the job changed (committed since its base, uncommitted, untracked) that sit in or under a forbidden path.
+  function touched(j: Job, forbidden: string[] = []) {
+    if (!forbidden.length) return [];
+    const files = [
+      git(j.worktree, "diff", "--name-only", "--no-renames", "-z", `${j.base}...${j.branch}`),
+      git(j.worktree, "diff", "--name-only", "--no-renames", "-z", "HEAD"),
+      git(j.worktree, "ls-files", "--others", "--exclude-standard", "-z"),
+    ].flatMap((out) => out.split("\0"));
+    const entries = forbidden.map((e) => e.replace(/^\.\//, "").replace(/\/+$/, ""));
+    return [...new Set(files)].filter((f) => f && entries.some((e) => f === e || f.startsWith(`${e}/`) || path.matchesGlob(f, e)));
+  }
+
+  // A fresh session on verifierModel in its own detached checkout of the job's commit. Our code reads each check's exit
+  // code from the Bash results; the verifier's words give only the verdict. Never throws: what it can't do is blocked.
+  async function verify(j: Job, brief: Brief, coding: Coding, run: Run, beat: () => void) {
+    const checks: Record<string, number | null> = Object.fromEntries((brief.check ?? []).map((c) => [c.trim(), null]));
+    let verdict = "blocked";
+    let summary: string;
+    let usd = 0;
+    if (!coding.verifierModel || coding.verifierModel === coding.model)
+      return { verdict, checks, usd, summary: `Not verified: verifierModel in coding.json is ${coding.verifierModel ? `the same as model (${coding.model})` : "missing"}; the verifier must run on a different model.` };
+    const dir = path.join(dataDir, "verify", `${j.id}-${j.run_no}`);
+    try {
+      const sha = git(j.repo, "rev-parse", j.branch).trim();
+      fs.rmSync(dir, { recursive: true, force: true });
+      git(j.repo, "worktree", "prune");
+      git(j.repo, "worktree", "add", "--detach", dir, sha);
+      update(j.id, { last_activity: "verifying" });
+      const list = (title: string, items?: string[]) => (items?.length ? `${title}\n${items.map((i) => `- ${i}`).join("\n")}` : "");
+      const q = query({
+        prompt: [
+          `You verify another agent's work on this goal: ${brief.goal}`,
+          `You are in a checkout of its commit ${sha.slice(0, 12)}. Never edit a file and never commit.`,
+          list("First run every one of these commands exactly as written, each in its own Bash call, before anything else:", brief.check),
+          list("Then check that each of these lines is true:", brief.done_when),
+          "End your final message with ## Verdict, then on its own line pass, fail or blocked (blocked when you couldn't run or see what you needed), then what you ran and saw.",
+        ].filter(Boolean).join("\n\n"),
+        options: { ...sessionOptions(dir, coding.verifierModel, run.ac), title: `verify ${j.id}`, disallowedTools: ["Edit", "Write", "NotebookEdit"] },
+      });
+      const commands = new Map<string, string>();
+      let result: any;
+      for await (const m of q as AsyncIterable<any>) {
+        beat();
+        if (m.type === "assistant")
+          for (const b of m.message.content)
+            if (b.type === "tool_use") {
+              log(j.id, `verifier ${b.name} ${short(b.input.command ?? b.input.file_path ?? b.input.pattern ?? b.input.path ?? JSON.stringify(b.input), 100)}`);
+              if (b.name === "Bash" && !b.input.run_in_background) commands.set(b.id, String(b.input.command).trim());
+            }
+        if (m.type === "user" && Array.isArray(m.message.content))
+          for (const b of m.message.content)
+            if (b.type === "tool_result") {
+              const out = typeof b.content === "string" ? b.content : (b.content ?? []).map((c: any) => c.text ?? "").join("");
+              log(j.id, `  verifier -> ${short(out, 200)}`);
+              const cmd = commands.get(b.tool_use_id);
+              if (cmd !== undefined && cmd in checks) {
+                // A result that isn't an exit code (timeout, denial) leaves the check not run; a non-zero run always counts.
+                const code = b.is_error ? (out.match(/^Exit code (\d+)/)?.[1] ?? null) : 0;
+                const before = checks[cmd];
+                checks[cmd] = before === null || before === 0 ? (code === null ? before : Number(code)) : before;
+              }
+            }
+        if (m.type === "result") {
+          result = m;
+          usd = m.total_cost_usd;
+        }
+      }
+      const out = result?.subtype === "success" && !result.is_error ? String(result.result) : "";
+      const at = out.search(/^## Verdict/m);
+      const word = out.slice(at).match(/^## Verdict\W*(\w+)/)?.[1]?.toLowerCase();
+      if (word === "pass" || word === "fail" || word === "blocked") verdict = word;
+      summary = at >= 0 ? out.slice(at).trim() : `The verifier ended without a verdict (${result ? String(result.result || result.subtype) : "no result"}).`;
+      const unrun = Object.keys(checks).filter((c) => checks[c] === null);
+      if (unrun.length) {
+        verdict = "blocked";
+        summary += `\nCheck never ran: ${unrun.join("; ")}`;
+      } else if (verdict === "pass" && Object.values(checks).some((c) => c !== 0)) verdict = "fail";
+      if (git(j.repo, "rev-parse", j.branch).trim() !== sha) {
+        verdict = "blocked";
+        summary += "\nThe job's branch moved during verification.";
+      }
+    } catch (err: any) {
+      verdict = "blocked";
+      summary = `The verifier could not run: ${gitError(err)}`;
+    } finally {
+      try {
+        git(j.repo, "worktree", "remove", "--force", dir);
+      } catch {
+        fs.rmSync(dir, { recursive: true, force: true });
+        git(j.repo, "worktree", "prune");
+      }
+    }
+    return { verdict, checks, summary, usd };
+  }
+
   function launch(j: Job, words: string, resume?: string) {
     update(j.id, { state: "running", error: null, last_event_at: Date.now() });
     const run: Run = { ac: new AbortController() };
+    const started = Date.now();
     aborts.set(j.id, run);
     runJob(j, words, resume, run)
       .catch((err) => {
-        update(j.id, { state: "failed", error: String(err?.message ?? err) });
+        const error = String(err?.message ?? err);
+        update(j.id, { state: "failed", error, report: noReport(j.id, error, Date.now() - started) });
         onEnd({ id: j.id, state: "failed", run_no: get(j.id)!.run_no });
       })
       .finally(() => {
@@ -124,41 +258,13 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
         run.ac.abort();
       }
     }, 1000);
-    const H = os.homedir();
     try {
       const q = query({
         prompt: words,
         options: {
-          cwd: j.worktree,
-          model: coding.model,
+          ...sessionOptions(j.worktree, coding.model, run.ac),
           resume,
           title: `job ${j.id}`,
-          abortController: run.ac,
-          settingSources: ["user", "project", "local"],
-          permissionMode: "acceptEdits",
-          env: { PATH: process.env.PATH, HOME: H, USER: process.env.USER, npm_config_cache: `/tmp/claude-${process.getuid!()}/npm-cache` },
-          sandbox: {
-            enabled: true,
-            failIfUnavailable: true,
-            allowUnsandboxedCommands: false,
-            autoAllowBashIfSandboxed: true,
-            network: { deniedDomains: ["github.com", "*.github.com", "api.github.com", "*.githubusercontent.com", "ghcr.io"] },
-            credentials: {
-              files: [`${H}/.ssh`, `${H}/.config/gh`, `${H}/.git-credentials`].map((p) => ({ path: p, mode: "deny" as const })),
-              envVars: ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN"].map((name) => ({ name, mode: "deny" as const })),
-            },
-          },
-          settings: {
-            disableAllHooks: true,
-            autoMemoryEnabled: false,
-            disableClaudeAiConnectors: true,
-            enabledPlugins: { "slack@anthropic-plugin-directory": false, "github@synced": false },
-          },
-          // Only the owner's allowlisted host: the keychain's GitHub token is readable inside the sandbox.
-          canUseTool: async (name, input) =>
-            name === "Skill" || (name === "SandboxNetworkAccess" && input.host === "registry.npmjs.org")
-              ? { behavior: "allow", updatedInput: input }
-              : { behavior: "deny", message: "Not allowed in a coding job." },
           ...(brief.limits?.usd ? { maxBudgetUsd: brief.limits.usd } : {}),
         },
       });
@@ -189,13 +295,25 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
       }
     } catch (err: any) {
       thrown = String(err?.message ?? err);
-    } finally {
-      clearInterval(watch);
     }
 
     const ok = result?.subtype === "success" && !result.is_error;
     const now = get(j.id)!;
-    const none = (why: string) => `No report from the job (${why}). Last activity: ${now.last_activity ?? "none"}. This run took ${age(Date.now() - started)}.`;
+    const none = (why: string) => noReport(j.id, why, Date.now() - started);
+    const body = ok ? String(result.result) : "";
+    const at = body.search(/^## Status/m);
+    const status = body.slice(at).match(/^## Status\s+(\w+)/)?.[1]?.toLowerCase();
+    let forbidden: string[] = [];
+    let verified: Awaited<ReturnType<typeof verify>> | undefined;
+    try {
+      // Done is our code's call: only a success report is checked, and the watch keeps running meanwhile.
+      if (ok && status === "success") {
+        forbidden = touched(j, brief.paths_forbidden);
+        if (!forbidden.length) verified = await verify(j, brief, coding, run, () => (last = Date.now()));
+      }
+    } finally {
+      clearInterval(watch);
+    }
     let state: string;
     let error: string | null = null;
     let report: string;
@@ -210,14 +328,23 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
       error = result ? String(result.result || result.errors?.join("; ") || result.subtype) : thrown ?? "the session ended without a result";
       report = none(error);
     } else {
-      const body = String(result.result);
-      const at = body.search(/^## Status/m);
-      const status = body.slice(at).match(/^## Status\s+(\w+)/)?.[1]?.toLowerCase();
       state = at < 0 ? "failed" : status === "success" ? "done" : status === "blocked" ? "needs_input" : "failed";
       if (at < 0) error = "no report";
       report = at < 0 ? none("it ended without the report headings") : body.slice(at).trim();
+      if (forbidden.length) {
+        state = "failed";
+        error = `changed forbidden paths: ${forbidden.join(", ")}`;
+      } else if (verified && verified.verdict !== "pass") {
+        state = "failed";
+        const bad = Object.entries(verified.checks).filter(([, c]) => c !== 0).map(([cmd, c]) => `check "${cmd}" ${c === null ? "never ran" : `exited ${c}`}`);
+        error = [...bad, `verifier verdict ${verified.verdict}`].join("; ");
+      }
     }
-    update(j.id, { state, error, report });
+    const kept = run.reason ? undefined : verified;
+    update(j.id, {
+      state, error, report, usd: now.usd + (verified?.usd ?? 0),
+      verdict: kept?.verdict ?? null, checks: kept ? JSON.stringify(kept.checks) : null, verifier: kept?.summary ?? null,
+    });
     if (state !== "stopped") onEnd({ id: j.id, state, run_no: now.run_no });
   }
 
@@ -323,6 +450,9 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
           `last activity: ${j.last_activity ?? "none yet"}`,
           j.error ? `error: ${j.error}` : "",
           j.report ? `report:\n${j.report}` : "report: none yet",
+          j.verdict ? `verdict: ${j.verdict}` : "",
+          j.checks ? `checks:\n${Object.entries(JSON.parse(j.checks)).map(([cmd, c]) => `- ${cmd}: ${c === null ? "never ran" : `exit ${c}`}`).join("\n")}` : "",
+          j.verifier ? `verifier:\n${j.verifier}` : "",
           "Report to the owner only what this shows; don't claim more than the report and state say.",
         ].filter(Boolean).join("\n"),
       );
@@ -346,7 +476,7 @@ export function jobsServer(jobs: Jobs, ownerEvents: number[]) {
       ),
       tool(
         "jobs",
-        "With no id: one line per coding job. With an id: its state, times, cost, last activity and report. `part: \"diff\"` is what it changed, `part: \"log\"` its tool calls; both come in pages.",
+        "With no id: one line per coding job. With an id: its state, times, cost, last activity, report and the verifier's verdict. `part: \"diff\"` is what it changed, `part: \"log\"` its tool calls; both come in pages.",
         { id: z.string().optional(), part: z.enum(["diff", "log"]).optional(), cursor: cursorParam },
         async ({ id, part, cursor }) => (id ? jobs.show(id, part, cursor) : jobs.list()),
       ),
