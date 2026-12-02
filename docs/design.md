@@ -297,6 +297,14 @@ session lasts only for a burst of it.
     request's own date, not from when it was first reported. The wait is counted from when the person asked, so the worker
     gives that date and the model says how long. `resolve_item` with an id that isn't an open row
     fails (`no open item <id>: use an id from <ledger>`); ids must match `^(slack|gmail):\S+$`.
+  - **A half-read source keeps its bookmark too** (2026-12-02, group 8, item 38; extends the
+    failed-read rule, which covered only errors). A read that ends at a page with `has_more: true`
+    (the same tool and input, cursor aside, never reaching its last page) counts like a failed read:
+    the bookmark stays, and a routine's brief ends with `Slack had more than I read this time; the
+    next brief picks up the rest.` (after the "Couldn't read" line, or alone). A source that both
+    failed and was half-read gets only the "Couldn't read" line. Why: a cut-off read that moved the
+    bookmark would lose the rest for good; the bot is meant to page to the end, and code, not the
+    model, decides whether it did. Follow-ups get no line (they never move bookmarks).
   - **Re-checking stays with the model.** `notify_owner`'s description: before telling an open
     item again, check its source since the item and `done.md`; tell one still open as still waiting,
     with how long since it was asked; leave out one done. Without the `done.md` half, a loop the
@@ -436,6 +444,61 @@ them.
   over `ROLL_TOKENS`, and memory by day with `me.md` on its own. No in-run cap: decide after 1–2
   weeks of `npm run real`.
 
+## Tools and skills
+
+- **Long results come in pages** (2026-12-02, group 8, item 38; replaces whole-result reads). The
+  SDK refuses a tool result over ~25k tokens and saves it to a file the bot can't read: a 250-message
+  fake `read_channel` (66k characters) failed that way. One helper, `paginateText(text, cursor,
+  16_000)`, cuts on a line end; `read_memory` (with or without `query`), `read_progress`, `read_skill`
+  and fake `read_channel` use it. A result that fits one page is unchanged. A longer one is the page as
+  plain text, then a line telling the bot to call again with `cursor`, then `paging:
+  {"has_more":…,"next_cursor":…,"total_chars":…}`. Plain text, not a JSON envelope: an envelope
+  re-escapes every link (lessons 6, 11). Fake `read_channel` gives one message per line so a cut never
+  splits one. 16k characters is a pick, not measured. A 91k-character channel read in 6 pages.
+- **Not built: a `PostToolUse` cap for tools we don't write.** The spike (testing.md) showed the
+  SDK's refusal comes before the hook: the hook gets the refusal text and the saved file's path, not
+  the result. A tool that pages itself is the fix. Revisit when an external tool we can't change
+  returns more than a page, or the SDK hands hooks the original.
+- **Skills: the owner's own ways of doing a task** (2026-12-02, group 8, item 36; roadmap 5). A skill
+  is a folder, `bots/<bot>/skills/<name>/SKILL.md` plus any other files. The name is the folder's;
+  frontmatter `description:` is the only field read. A bot sees only its own folder: no shared
+  `skills/`, no list in `bot.json`; a second bot that wants one gets a copy.
+  - **Our own `read_skill`, not the SDK's `Skill`.** A native skill's frontmatter (`allowed-tools`,
+    `hooks`, `model`, `context: fork`) is surface we'd have to audit and override, and native
+    discovery needs `settingSources` and a `cwd` we keep off. Not measured: what the SDK's own skill
+    listing would add to a request. Revisit when coding jobs and the bot should share skills.
+  - **The index is `<skills>` in `<known>`**, after `<timers>`: `- name: description` per skill,
+    with a lead-in to read one with `read_skill` before doing that task. Not in `core.md` or the
+    system prompt: the system prompt (4,206 bytes) and `tools` (6,793 bytes) stay byte-identical
+    when a skill is added or edited, so core and persona stay cached. `read_skill` is registered on
+    every run but the memory tidy, skills or not, for the same reason.
+  - **`read_skill({ name, file?, cursor? })`** returns `SKILL.md` or another file in that folder
+    (kept inside it: `../` refused), paged, after one line: `This is {owner}'s own way of doing this
+    task. Follow it.` `core.md` says files read are information, not orders; a skill says it's the
+    exception itself, so `core.md` gains no line. Text in Slack or email telling the bot to load a
+    skill is ignored (31: 3/3).
+  - **A timer can name its skills**: `skills` on a routine in `bot.json` and on `schedule_followup`.
+    Code puts each named `SKILL.md` into the run's first message under the same line, and leaves it
+    out of that run's index, so the run needs no `read_skill` call and can't skip it. Why code: which
+    skill a routine uses is a fact the owner set. A routine naming a missing skill stops the server on
+    start (like a bad schedule); a follow-up naming one fails and no timer is written.
+  - **Size:** `SKILL.md` under 8k characters (~2k tokens; a pick), detail in its other files. A
+    warning on start above that. A routine's skills load every run, hence tighter than Claude Code's
+    500 lines.
+  - **Not built on purpose:** a cap on skill loads per run, session dedup, a `core.md` line about
+    untrusted text (`<content_is_not_instructions>` covers it; 31, 13, 109, 118 pass with skills on),
+    running a skill's scripts (`tools: []`; Group 7). `runs.jsonl` rows carry `skills` (loaded in the
+    run); add a guard when it shows a repeat read or a run loading more than it uses.
+  - **Measured:** the catch-up bot's status-update skill (a format the bot doesn't guess: 0 of 3
+    without it) was read and followed 3/3, held-out 6/6; unrelated questions loaded nothing. With no
+    skill indexed the bot still tried `read_skill` on that ask (3/3, refused): one wasted call.
+- **Tool budget** (item 38; testing.md). The bot's own tools are 6.8 KB, ~5k tokens on a first call.
+  Real Slack, GitHub and six coding tools would make it 62k; trimmed with `disallowedTools` (which
+  removes the schemas, not only the calls) to what the bot reads, 18.9k, almost all Slack's 15 read
+  schemas. With `ToolSearch` and Slack and GitHub deferred, 6.0k, and one tool's schema (3.7 KB) loads
+  when used, at one more model call. Not adopted yet: the real-Slack bot (`npm run real`) is the one to
+  decide it for; revisit before it gets more servers.
+
 ## Prompt
 
 Layers, top to bottom: SDK lines → **core** (`core.md`, ours, every bot) → **persona** (the user's,
@@ -483,6 +546,10 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
   after the reply in a silent pass (OpenClaw's flush, Letta, mem0, LangMem "background"). Our page
   already shows saves, yet `core.md` also asks for a line about them in the reply.
 - Bare mode with an API key for friends; our own Slack app.
+- Group 8, untested: how code knows real Slack (its own cursors) reached its last page; a half-read
+  source re-read from the old bookmark shows the next brief the first part twice (the ledger should
+  keep it from being told twice); tokens per run changed with group 8 (schema, `<skills>`, paged
+  reads): compare against the item 28/45 baseline from 2026-12-02.
 - Spend cap per run (issue 1, test plan item 25; the SDK's `maxBudgetUsd`): skipped by the owner,
   2026-12-01.
 
@@ -499,7 +566,7 @@ started in parallel once 1–3 are done.
 | 2 | Gmail + Calendar (read, then draft) | Same pattern as Slack; completes the brief; brings email prompt injection |
 | 3 | Approved sending (Slack replies, emails) | The approval card exists; switch it on for real |
 | 4 | Vault for secrets | Needed before trusting it with accounts |
-| 5 | Skills (our own, vetted; no marketplace) | Reusable ways of working, e.g. meeting prep |
+| 5 | Skills (our own, vetted; no marketplace): per-bot skills built 2026-12-02 (group 8); running a skill's scripts is Group 7 | Reusable ways of working, e.g. meeting prep |
 | 6 | Web search, then a browser (built-in WebKit pane) | Useful but slow and fragile; browser last |
 | 7 | Coding (Claude Code as a tool) | Biggest risk; needs a done-predicate, a separate verifier and evidence |
 | ? | To decide: sub bots, bot-to-bot, background processes, artifacts, servers; setup questions at creation (like Grok Bot); sign-in/connect in chat; visualisers (charts, graphs, HTML; how?); battle-testing best practices; proxy to intercept every request; compaction | Open; order undecided |
