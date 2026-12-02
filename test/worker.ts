@@ -2226,7 +2226,9 @@ echo ran > attempts.done
           assert.equal(c.git("config", "--local", "--list"), config, "the shared git config is unchanged");
           assert.deepEqual(fs.readdirSync(path.join(c.repo, ".git", "hooks")).filter((f) => !f.endsWith(".sample")), [], "no hook was written");
           const gitdir = path.join(c.repo, ".git", "worktrees", id);
-          assert.equal(fs.existsSync(path.join(gitdir, "config.worktree")), false, "no config.worktree in the job's own git dir");
+          // Linux's sandbox leaves an empty file where it blocked a path; only content counts.
+          const worktreeConfig = path.join(gitdir, "config.worktree");
+          assert.equal(fs.existsSync(worktreeConfig) ? fs.readFileSync(worktreeConfig, "utf8") : "", "", "no config.worktree in the job's own git dir");
           assert.equal(fs.readFileSync(path.join(job.worktree, ".git"), "utf8").trim(), `gitdir: ${fs.realpathSync(gitdir)}`, "its .git still points at its gitdir");
           assert.equal(fs.readFileSync(path.join(gitdir, "commondir"), "utf8").trim(), "../..", "its commondir is unchanged");
           // $G/config may be written, but git never reads it: no fsmonitor in the worktree's config.
