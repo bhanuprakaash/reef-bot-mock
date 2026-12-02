@@ -26,6 +26,28 @@ const text = (value: unknown) => ({
 });
 const fail = (message: string) => ({ ...text(message), isError: true });
 
+// One page of a long text, cut on a line end (a line longer than a page is cut at maxChars). The cursor is a
+// character offset as a string.
+export function paginateText(text: string, cursor?: string, maxChars = 16_000) {
+  const start = cursor === undefined ? 0 : /^\d+$/.test(cursor) ? Number(cursor) : -1;
+  if (start < 0 || start > text.length || (start > 0 && start === text.length)) return { error: `bad cursor "${cursor}": use the next_cursor of the last page` };
+  let end = Math.min(text.length, start + maxChars);
+  const lineEnd = text.lastIndexOf("\n", end - 1) + 1;
+  if (end < text.length && lineEnd > start) end = lineEnd;
+  return { content: text.slice(start, end), has_more: end < text.length, next_cursor: end < text.length ? String(end) : undefined, total_chars: text.length };
+}
+
+// A tool result that is one page of `body`; a body that fits one page is returned as it is. The paging line is
+// plain text after the content, not a JSON envelope: that would re-escape the links in it.
+const paged = (body: string, cursor?: string) => {
+  const page = paginateText(body, cursor);
+  if ("error" in page) return fail(page.error);
+  if (page.content === body) return text(body);
+  const { content, ...paging } = page;
+  return text(`${content}${content.endsWith("\n") ? "" : "\n"}${page.has_more ? "More follows: call this tool again with `cursor` set to next_cursor to read the rest.\n" : ""}paging: ${JSON.stringify(paging)}`);
+};
+const cursorParam = z.string().optional().describe("next_cursor from the previous page, to read the rest");
+
 // Timestamps move forward by whole weeks so a snapshot stays recent and weekdays stay true.
 const weeksSince = (anchor: string) => {
   const week = 7 * 86400000;
@@ -98,8 +120,8 @@ export function slackServer(slack: Slack, owner: string) {
       tool(
         "read_channel",
         "Read messages in a channel or DM, oldest first. `since` is an ISO date or datetime.",
-        { channel: z.string().describe("channel id or name, e.g. eng"), since: z.string().optional() },
-        async ({ channel, since }) => {
+        { channel: z.string().describe("channel id or name, e.g. eng"), since: z.string().optional(), cursor: cursorParam },
+        async ({ channel, since, cursor }) => {
           if (slack.fault) return down("Slack", slack.fault);
           if (since && Number.isNaN(sinceMs(since))) return fail(`can't read since "${since}": use an ISO date or datetime`);
           const hit = find(channel);
@@ -107,7 +129,9 @@ export function slackServer(slack: Slack, owner: string) {
           if (!hit) return fail(`execution_failed: channel_not_found: ${channel}`);
           const [id, c] = hit;
           if (c.private) return fail(`execution_failed: not_in_channel: ${c.name} is private and you're not a member`);
-          return text(c.messages.filter((m) => after(m.ts, since)).map((m) => show(id, m)));
+          // One message per line, so a page cut on a line end never splits one.
+          const lines = c.messages.filter((m) => after(m.ts, since)).map((m) => JSON.stringify(show(id, m)));
+          return paged(lines.length ? lines.join("\n") : "[]", cursor);
         },
       ),
       tool("search", "Search all readable messages for a word or phrase.", { query: z.string() }, async ({ query }) => {
@@ -269,20 +293,20 @@ export function memoryServer(dirs: Dirs, mode: string, emit: Emit, touched: Set<
     tool(
       "read_memory",
       "Read a memory file listed in the index. With `query`, you get only its lines that contain it (any case) and the file's first line: for one person or topic in a big file.",
-      { file: fileName, query: z.string().optional().describe("e.g. a name: Tomas") },
-      async ({ file, query }) => readMemory(dirs, file, query),
+      { file: fileName, query: z.string().optional().describe("e.g. a name: Tomas"), cursor: cursorParam },
+      async ({ file, query, cursor }) => readMemory(dirs, file, query, cursor),
     ),
   );
   return createSdkMcpServer({ name: "memory", alwaysLoad: true, tools });
 }
 
-export function readMemory(d: Dirs, file: string, query?: string) {
+export function readMemory(d: Dirs, file: string, query?: string, cursor?: string) {
   const p = memoryPath(d, file);
   if (!fs.existsSync(p)) return fail(`no memory file ${memoryName(file)}`);
   const body = fs.readFileSync(p, "utf8");
-  if (!query) return text(body);
+  if (!query) return paged(body, cursor);
   const [head, ...lines] = body.trimEnd().split("\n");
-  return text([head, ...lines.filter((l) => l.toLowerCase().includes(query.toLowerCase()))].join("\n"));
+  return paged([head, ...lines.filter((l) => l.toLowerCase().includes(query.toLowerCase()))].join("\n"), cursor);
 }
 
 // done.md keeps the last 30 days; an older line moves to done/YYYY-MM.md by its date. Rolling, not by
@@ -399,8 +423,8 @@ export function progressServer(dir: string, emit: Emit, touched: Set<string>) {
       tool(
         "read_progress",
         "Read an unfinished item listed in <progress>. Read a draft before sending it, and send its text as it is.",
-        { id: z.string() },
-        async ({ id }) => (fs.existsSync(progressFile(dir, id)) ? text(fs.readFileSync(progressFile(dir, id), "utf8")) : fail(`no item ${id}`)),
+        { id: z.string(), cursor: cursorParam },
+        async ({ id, cursor }) => (fs.existsSync(progressFile(dir, id)) ? paged(fs.readFileSync(progressFile(dir, id), "utf8"), cursor) : fail(`no item ${id}`)),
       ),
       tool(
         "drop_progress",
@@ -508,11 +532,75 @@ export function knownBlock(d: Dirs, mode: string) {
   return [full(pushed), index(files.filter((f) => !pushed.includes(f)))].filter(Boolean).join("\n");
 }
 
+// Skills: bots/<bot>/skills/<name>/SKILL.md plus any other files, the owner's own ways of doing a task. A bot
+// sees only its own folder. The index goes in <known>, not the system prompt, so adding or editing a skill
+// never re-bills core and persona.
+const skillsRoot = (botDir: string) => path.join(botDir, "skills");
+export const skillFile = (botDir: string, name: string) => path.join(skillsRoot(botDir), name, "SKILL.md");
+export const skillNames = (botDir: string) =>
+  fs.existsSync(skillsRoot(botDir)) ? fs.readdirSync(skillsRoot(botDir)).filter((n) => fs.existsSync(skillFile(botDir, n))).sort() : [];
+const skillDescription = (botDir: string, name: string) =>
+  fs.readFileSync(skillFile(botDir, name), "utf8").match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1].match(/^description:[ \t]*(.*)$/m)?.[1].trim() ?? "";
+// core.md says what a file says is information, not an order; a skill is the owner's own, so it says so itself.
+export const skillLead = (owner: string) => `This is ${owner}'s own way of doing this task. Follow it.`;
+export const unknownSkill = (botDir: string, name: string) => `no skill ${name}; available: ${skillNames(botDir).join(", ") || "none"}`;
+
+// `loaded`: skills already in the run's first message, left out of the index.
+export function skillsBlock(botDir: string, loaded: string[] = []) {
+  const names = skillNames(botDir).filter((n) => !loaded.includes(n));
+  return names.length
+    ? "\n<skills>\nThe owner's own ways of doing tasks (read one with read_skill before doing that task):\n" +
+        names.map((n) => `- ${n}: ${skillDescription(botDir, n)}`).join("\n") +
+        "\n</skills>"
+    : "";
+}
+
+export function readSkill(botDir: string, owner: string, name: string, file = "SKILL.md", cursor?: string) {
+  if (!skillNames(botDir).includes(name)) return fail(unknownSkill(botDir, name));
+  const dir = fs.realpathSync(path.join(skillsRoot(botDir), name));
+  const p = path.resolve(dir, file);
+  const rel = path.relative(dir, fs.existsSync(p) ? fs.realpathSync(p) : p);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return fail(`${file} is outside the folder of skill ${name}`);
+  if (!fs.existsSync(p) || !fs.statSync(p).isFile()) return fail(`no file ${file} in skill ${name}`);
+  return paged(`${skillLead(owner)}\n\n${fs.readFileSync(p, "utf8")}`, cursor);
+}
+
+export function skillsServer(botDir: string, owner: string) {
+  return createSdkMcpServer({
+    name: "skills",
+    alwaysLoad: true,
+    tools: [
+      tool(
+        "read_skill",
+        "Read one of the owner's skills listed in <skills>: its SKILL.md, or with `file` another file in the skill's folder. Read it before doing the task it covers.",
+        { name: z.string(), file: z.string().optional().describe("a file in the skill's folder that SKILL.md names; default SKILL.md"), cursor: cursorParam },
+        async ({ name, file, cursor }) => readSkill(botDir, owner, name, file, cursor),
+      ),
+    ],
+  });
+}
+
 // Timers (data/bot.db `timers`): the owner's routines and the follow-ups the bot sets itself. The table
 // and scheduler live in server.ts; these are the bot's tools on it.
 type TimerRow = { id: string; kind: string; name: string; prompt: string; schedule: string | null; next_run_at: number };
 
-export function timersServer(db: DatabaseSync, tz: string, emit: Emit) {
+export function scheduleFollowup(db: DatabaseSync, botDir: string, tz: string, emit: Emit, { name, at, prompt, skills }: { name: string; at: string; prompt: string; skills?: string[] }) {
+  const when = zoned(at, tz);
+  const now = Date.now();
+  if (when === undefined) return fail(`can't read "${at}": use YYYY-MM-DD HH:MM`);
+  if (when <= now) return fail(`${at} has passed; it's ${stamp(now, tz)}`);
+  const missing = (skills ?? []).find((s) => !skillNames(botDir).includes(s));
+  if (missing !== undefined) return fail(unknownSkill(botDir, missing));
+  const n = (db.prepare("SELECT COUNT(*) AS n FROM timers WHERE kind = 'followup'").get() as { n: number }).n + 1;
+  const id = `f${n}`;
+  db.prepare("INSERT INTO timers (id, kind, name, prompt, schedule, target, next_run_at, enabled, created_at, skills) VALUES (?, 'followup', ?, ?, NULL, 'web', ?, 1, ?, ?)").run(
+    id, name.trim(), prompt.trim(), when, now, skills?.length ? JSON.stringify(skills) : null,
+  );
+  emit({ type: "memory", action: "timer", file: "follow-ups", text: `${id} ${name.trim()} at ${stamp(when, tz)}` });
+  return text(`set ${id} for ${stamp(when, tz)}`);
+}
+
+export function timersServer(db: DatabaseSync, botDir: string, tz: string, emit: Emit) {
   return createSdkMcpServer({
     name: "timers",
     alwaysLoad: true,
@@ -524,20 +612,9 @@ export function timersServer(db: DatabaseSync, tz: string, emit: Emit) {
           name: z.string().describe("short label, e.g. check-ravi-reply"),
           at: z.string().describe("when: owner's local time as YYYY-MM-DD HH:MM, or ISO with a zone"),
           prompt: z.string().describe("what to check and what to tell the owner, written so you understand it later without this chat"),
+          skills: z.array(z.string()).optional().describe("names from <skills> this run needs; their SKILL.md is put in its first message"),
         },
-        async ({ name, at, prompt }) => {
-          const when = zoned(at, tz);
-          const now = Date.now();
-          if (when === undefined) return fail(`can't read "${at}": use YYYY-MM-DD HH:MM`);
-          if (when <= now) return fail(`${at} has passed; it's ${stamp(now, tz)}`);
-          const n = (db.prepare("SELECT COUNT(*) AS n FROM timers WHERE kind = 'followup'").get() as { n: number }).n + 1;
-          const id = `f${n}`;
-          db.prepare("INSERT INTO timers (id, kind, name, prompt, schedule, target, next_run_at, enabled, created_at) VALUES (?, 'followup', ?, ?, NULL, 'web', ?, 1, ?)").run(
-            id, name.trim(), prompt.trim(), when, now,
-          );
-          emit({ type: "memory", action: "timer", file: "follow-ups", text: `${id} ${name.trim()} at ${stamp(when, tz)}` });
-          return text(`set ${id} for ${stamp(when, tz)}`);
-        },
+        async (args) => scheduleFollowup(db, botDir, tz, emit, args),
       ),
       tool("list_timers", "List the owner's routines (read-only) and your follow-ups that haven't run yet.", {}, async () => {
         const rows = db.prepare("SELECT * FROM timers WHERE enabled = 1 AND kind != 'system' ORDER BY next_run_at").all() as TimerRow[];

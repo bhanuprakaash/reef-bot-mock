@@ -17,7 +17,7 @@ npm test           # battle tests; see docs/testing.md
 
 Settings: `BOT=catchup` (folder under `bots/`), `MEMORY=push|pull|hybrid`, `MEMORY_AT=message|system`,
 `SESSION=auto|resume|recent|fresh`, `ROLL_IDLE_MIN`, `ROLL_TOKENS`, `PORT`, `TIMER_POLL_MS`,
-`TIMER_GRACE_MIN`, `BOT_TZ`, `SLACK_FIXTURE`, `GMAIL_FIXTURE` (a fixture's `fault`, e.g. `"timeout"`, makes every read of that source fail). Routines and the owner's `timezone` go in `bot.json`. `DATA` (default
+`TIMER_GRACE_MIN`, `BOT_TZ`, `SLACK_FIXTURE`, `GMAIL_FIXTURE` (a fixture's `fault`, e.g. `"timeout"`, makes every read of that source fail). Routines (each may name `skills`) and the owner's `timezone` go in `bot.json`; a skill is a folder `bots/<name>/skills/<skill>/` with a `SKILL.md` (see design.md, "Tools and skills"). `DATA` (default
 `data/<BOT>`), `BOT_DIR` (default `bots/<BOT>`), `SHARED_MEMORY_DIR` (default `memory/`: `me.md` and
 `people.md`, shared by every bot) and `BOT_MEMORY_DIR` (default `<BOT_DIR>/memory`) move the
 server's folders; `npm run real` uses `data/real/` and `data/real/memory/`. `FRESH=1` clears the
@@ -37,10 +37,10 @@ To see what goes to Anthropic: `npm run proxy`, then start `src/server.ts` with
 ```text
 core.md            core prompt shared by every bot
 memory/            me.md and people.md, shared by every bot
-bots/<name>/       bot.json (model, effort, memory mode), persona.md, memory/ (loops.md, done.md, done/YYYY-MM.md, progress/)
+bots/<name>/       bot.json (model, effort, memory mode), persona.md, memory/ (loops.md, done.md, done/YYYY-MM.md, progress/), skills/<skill>/SKILL.md
 data/<name>/       bot.db, approvals/, runs.jsonl, slack_dm.jsonl
 src/bot.ts         one bot turn: query() with lean options, tools, approvals; the owner's clock
-src/tools.ts       fake Slack and Gmail, memory, progress, timer and notify_owner tools (in-process MCP servers)
+src/tools.ts       fake Slack and Gmail, memory, progress, skills, timer and notify_owner tools (in-process MCP servers); long results come in pages
 src/server.ts      chat server: message inbox and timers (bot.db), scheduler, one worker, SSE stream, approval cards, run log
 src/proxy.ts       capture proxy
 index.html         chat page

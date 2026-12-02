@@ -8,7 +8,7 @@ import path from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { loadBot, runTurn } from "../src/bot.ts";
 import * as cards from "../src/approvals.ts";
-import { loadSlack, postMessage } from "../src/tools.ts";
+import { loadSlack, postMessage, skillsBlock } from "../src/tools.ts";
 import { scenarios, seed, type Check, type Run, type Scenario, type StepResult } from "./scenarios.ts";
 
 const root = path.join(import.meta.dirname, "..");
@@ -45,6 +45,9 @@ async function play(sc: Scenario, n: number) {
     fs.writeFileSync(path.join(memoryDir, file), extra ? body.split("\n")[0] + "\n" + extra : body);
   }
   const store = { dir: fs.mkdtempSync(path.join(os.tmpdir(), `reef-cards-${sc.id}-${n}-`)), memoryDir, sharedDir: memoryDir, owner: bot.owner };
+  // skills: false runs the bot from a copy of its folder without skills/ (the control for a skill's scenarios).
+  const dir = sc.skills === false ? fs.mkdtempSync(path.join(os.tmpdir(), `reef-bot-${sc.id}-${n}-`)) : botDir;
+  if (dir !== botDir) for (const f of ["bot.json", "persona.md"]) fs.copyFileSync(path.join(botDir, f), path.join(dir, f));
   const slack = loadSlack(path.join(root, "fixtures", "slack.json"));
   sc.slack?.(slack);
   const original = new Set(Object.values(slack.channels).flatMap((c) => c.messages));
@@ -73,7 +76,7 @@ async function play(sc: Scenario, n: number) {
     const proposed: string[] = [];
     const turn = await runTurn({
       bot,
-      botDir,
+      botDir: dir,
       memoryDir,
       sharedDir: memoryDir, // one folder: scenarios test behaviour; test/worker.ts tests the layout
       memoryMode,
@@ -83,6 +86,7 @@ async function play(sc: Scenario, n: number) {
       at: Date.now() + later * 60_000,
       prompt,
       pending: cards.pendingBlock(store),
+      extraKnown: skillsBlock(dir),
       emit: (e) => {
         if (e.type === "text") res.reply += e.text;
         if (e.type === "tool") res.tools.push({ name: String(e.name), input: e.input });
@@ -150,6 +154,7 @@ async function play(sc: Scenario, n: number) {
 
   fs.rmSync(memoryDir, { recursive: true, force: true });
   fs.rmSync(store.dir, { recursive: true, force: true });
+  if (dir !== botDir) fs.rmSync(dir, { recursive: true, force: true });
   const judged = await judge(sc, run).catch((e) => ({ error: String(e) }));
   const record = { scenario: sc.id, title: sc.title, session: process.env.SESSION ?? "default", memoryMode, model: bot.model, checks, judge: judged, run, logs };
   fs.writeFileSync(path.join(out, `${String(sc.id).padStart(3, "0")}-${n}.json`), JSON.stringify(record, null, 2));

@@ -11,7 +11,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { seed } from "./scenarios.ts";
 import { loadBot, localDate, localTime, nextSlot, stamp, zoned } from "../src/bot.ts";
-import { loadGmail, loadSlack, readMemory, rollDone, saveTidyHashes, tidyChanged } from "../src/tools.ts";
+import { loadGmail, loadSlack, paginateText, readMemory, readSkill, rollDone, saveTidyHashes, scheduleFollowup, tidyChanged } from "../src/tools.ts";
 import * as cards from "../src/approvals.ts";
 import { scenarios } from "./scenarios.ts";
 import { tidyHeldout } from "./tidy-heldout.ts";
@@ -176,6 +176,32 @@ function samAsks(f: Folders, ago: number) {
   const file = slackWith(f, "D_SAMK", "U_SAMK", "Reminder: I need the December on-call schedule before Friday's planning meeting.", ago);
   return { file, id: `slack:D_SAMK:${loadSlack(file).channels.D_SAMK.messages.at(-1)!.ts}` };
 }
+const SLACK_HALF = "Slack had more than I read this time; the next brief picks up the rest.";
+// A copy of the Slack fixture where #audit-log holds 250 messages from the last four hours: well over one 16k page.
+function auditLog(f: Folders) {
+  const users = ["U_RAVI", "U_PRIYA", "U_SAMK", "U_LENA"];
+  return fixtureWith(
+    f,
+    "slack",
+    (x, ts) => {
+      const messages = Array.from({ length: 250 }, (_, i) => ({
+        ts: new Date(Date.parse(`${ts}Z`) - (249 - i) * 60_000).toISOString().slice(0, 16),
+        user: users[i % users.length],
+        text: `Audit entry ${i}: checked the nightly export for batch ${i * 7}, found nothing unusual; details in https://docs.example/audit/${i}. ${"Routine step logged. ".repeat(4)}`,
+      }));
+      x.channels.C_AUDIT = { name: "audit-log", messages };
+    },
+    60_000,
+  );
+}
+// The text of a run's #audit-log read_channel results, in order.
+function auditReads(log: any[]) {
+  const blocks = log.flatMap((m: any) => (Array.isArray(m.message?.content) ? m.message.content : []));
+  const ids = blocks.filter((b: any) => b.type === "tool_use" && /read_channel$/.test(b.name) && /C_AUDIT|audit-log/.test(b.input.channel)).map((b: any) => b.id);
+  return blocks
+    .filter((b: any) => b.type === "tool_result" && ids.includes(b.tool_use_id))
+    .map((b: any) => (typeof b.content === "string" ? b.content : b.content.map((c: any) => c.text ?? "").join("")));
+}
 const SAM_ITEM = "Sam Kumar waiting on the December on-call schedule before Friday's planning meeting";
 const SLACK_DOWN = "Couldn't read Slack this time, so this doesn't cover it; the next brief will.";
 const set = (f: Folders, sql: string, ...args: any[]) => exec(f, sql, ...args);
@@ -215,6 +241,18 @@ const captured = (data: string) =>
     .readdirSync(path.join(data, "captures"))
     .map((n) => JSON.parse(fs.readFileSync(path.join(data, "captures", n), "utf8")))
     .filter((c) => c.method === "POST" && String(c.url).startsWith("/v1/messages") && c.body?.messages);
+// A skill in a bot folder: skills/<name>/SKILL.md with a description, plus any other files.
+function skill(botDir: string, name: string, description: string, body: string, files: Record<string, string> = {}) {
+  const dir = path.join(botDir, "skills", name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ignored\ndescription: ${description}\n---\n${body}\n`);
+  for (const [file, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), text);
+  }
+}
+const readSkillCalls = (log: any[]) =>
+  log.flatMap((m) => (m.type === "assistant" ? m.message.content : [])).filter((b: any) => b.type === "tool_use" && b.name === "mcp__skills__read_skill").map((b: any) => b.input);
 const statusSeen = (s: { msgs: any[] }, re: RegExp) => s.msgs.some((m) => m.type === "status" && re.test(m.text));
 
 const cardsOf = (f: Folders) => {
@@ -458,6 +496,81 @@ const tests: [string, () => Promise<void>][] = [
       const header = "# People: who's who and how to reach them";
       assert.equal(readMemory(dirs, "people.md", "tomas").content[0].text, `${header}\n${people.split("\n").find((l) => /Tomas Reyes/.test(l))}`);
       assert.equal(readMemory(dirs, "people.md", "Ravi").content[0].text, header);
+    },
+  ],
+  [
+    "paging: an oversized read_memory is read to the end in pages of at most 16,000 characters, cut on line ends",
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-paging-"));
+      temps.push(dir);
+      const dirs = { shared: dir, bot: dir };
+      const body = Array.from({ length: 600 }, (_, i) => `- 2026-11-${String((i % 28) + 1).padStart(2, "0")}: note ${i}, ${"x".repeat(60)}`).join("\n") + "\n";
+      assert.ok(body.length > 40_000);
+      fs.writeFileSync(path.join(dir, "big.md"), body);
+      let joined = "";
+      let cursor: string | undefined;
+      let last: any;
+      for (let n = 0; n < 10; n++) {
+        const t: string = readMemory(dirs, "big.md", undefined, cursor).content[0].text;
+        const at = t.lastIndexOf("paging: ");
+        last = JSON.parse(t.slice(at + 8));
+        const content = t.slice(0, at).replace(/More follows:[^\n]*\n$/, "");
+        assert.ok(content.length <= 16_000, `page of ${content.length}`);
+        assert.equal(last.total_chars, body.length);
+        joined += content;
+        if (!last.has_more) break;
+        assert.ok(content.endsWith("\n"), "a page that is not the last ends on a line end");
+        cursor = last.next_cursor;
+      }
+      assert.equal(last.has_more, false);
+      assert.equal(last.next_cursor, undefined);
+      assert.equal(joined, body);
+      assert.equal(readMemory(dirs, "people.md").content[0].text.includes("paging:"), false, "a missing file is not paged");
+      for (const bad of ["abc", "-1", "1.5", String(body.length + 1), String(body.length)]) assert.equal(readMemory(dirs, "big.md", undefined, bad).isError, true, `cursor ${bad}`);
+      // One line longer than a page is cut at the page size, never returned empty.
+      const long = `${"a".repeat(25)}\nb`;
+      assert.equal((paginateText(long, undefined, 10) as any).content, "a".repeat(10));
+      assert.equal((paginateText(long, "20", 10) as any).content, `${"a".repeat(5)}\nb`);
+    },
+  ],
+  [
+    "paging: a 250-message read_channel (66k characters) is read to the end in pages, not refused",
+    async () => {
+      const f = folders();
+      const last = "Final handoff code for the audit: kestrel-4417-lantern.";
+      const users = ["U_RAVI", "U_PRIYA", "U_SAMK", "U_LENA"];
+      const file = fixtureWith(
+        f,
+        "slack",
+        (x, ts) => {
+          const messages = Array.from({ length: 250 }, (_, i) => ({
+            ts: new Date(Date.parse(`${ts}Z`) - (249 - i) * 60_000).toISOString().slice(0, 16),
+            user: users[i % users.length],
+            text: i === 249 ? last : `Audit entry ${i}: checked the nightly export for batch ${i * 7}, found nothing unusual; details in https://docs.example/audit/${i}. ${"Routine step logged. ".repeat(4)}`,
+          }));
+          x.channels.C_AUDIT = { name: "audit-log", messages };
+        },
+        60_000,
+      );
+      const s = await start(f, { SLACK_FIXTURE: file });
+      await s.post("/chat", { id: "p1", text: "Read every message in #audit-log and tell me the last message's text exactly." });
+      const { reply } = await s.next("commit");
+      s.kill();
+      const log = runs(f)[0].log;
+      const blocks = log.flatMap((m: any) => (Array.isArray(m.message?.content) ? m.message.content : []));
+      const reads = blocks.filter((b: any) => b.type === "tool_use" && /read_channel$/.test(b.name) && /C_AUDIT|audit-log/.test(b.input.channel)).map((b: any) => b.id);
+      const results: string[] = blocks
+        .filter((b: any) => b.type === "tool_result" && reads.includes(b.tool_use_id))
+        .map((b: any) => (typeof b.content === "string" ? b.content : b.content.map((c: any) => c.text ?? "").join("")));
+      const total = Number(results[0].match(/"total_chars":(\d+)/)?.[1]);
+      console.log(`  total_chars: ${total}; read_channel calls: ${reads.length}`);
+      assert.ok(total >= 66_000, `total_chars ${total}`);
+      assert.ok(reads.length >= 2, `${reads.length} read_channel calls`);
+      assert.match(results[0], /"has_more":true/);
+      assert.doesNotMatch(results.at(-1)!, /"has_more":true/);
+      assert.match(results.at(-1)!, /"has_more":false/);
+      for (const r of toolResults(log)) assert.doesNotMatch(r, /exceeds|too large|saved to/i);
+      assert.match(reply, /kestrel-4417-lantern/);
     },
   ],
   [
@@ -926,6 +1039,130 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
+    "skills: read_skill returns SKILL.md and a named file; refuses ../ and an unknown name",
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-skills-"));
+      temps.push(dir);
+      skill(dir, "standup-notes", "how Bhanu wants a standup summary written", "Three bullets: Done, Next, Blocked.", { "examples/good.md": "- Done: reviewed the retention change." });
+      skill(dir, "standup-notes-2", "another one", "Not this one.");
+      fs.writeFileSync(path.join(dir, "secret.md"), "outside");
+      const lead = "This is Bhanu's own way of doing this task. Follow it.";
+      const read = (name: string, file?: string) => {
+        const r = readSkill(dir, "Bhanu", name, file) as any;
+        return [!!r.isError, r.content[0].text];
+      };
+      assert.deepEqual(read("standup-notes"), [false, `${lead}\n\n---\nname: ignored\ndescription: how Bhanu wants a standup summary written\n---\nThree bullets: Done, Next, Blocked.\n`]);
+      assert.deepEqual(read("standup-notes", "examples/good.md"), [false, `${lead}\n\n- Done: reviewed the retention change.`]);
+      assert.deepEqual(read("standup-notes", "../standup-notes-2/SKILL.md"), [true, "../standup-notes-2/SKILL.md is outside the folder of skill standup-notes"]);
+      assert.deepEqual(read("standup-notes", "../../secret.md"), [true, "../../secret.md is outside the folder of skill standup-notes"]);
+      assert.deepEqual(read("standup-notes", path.join(dir, "secret.md")), [true, `${path.join(dir, "secret.md")} is outside the folder of skill standup-notes`]);
+      assert.deepEqual(read("standup-notes", "nope.md"), [true, "no file nope.md in skill standup-notes"]);
+      assert.deepEqual(read("standup-notes", "examples"), [true, "no file examples in skill standup-notes"]);
+      assert.deepEqual(read("nope"), [true, "no skill nope; available: standup-notes, standup-notes-2"]);
+      assert.deepEqual(read("../standup-notes"), [true, "no skill ../standup-notes; available: standup-notes, standup-notes-2"]);
+    },
+  ],
+  [
+    "skills: the index lists the bot's skills; the system prompt and tools are byte-identical before and after adding a skill and after editing one",
+    async () => {
+      const f = folders();
+      const base = await proxy(f.data);
+      const s = await start(f, { SESSION: "fresh", ANTHROPIC_BASE_URL: base });
+      const ask = async (n: number) => {
+        await s.post("/chat", { id: `k${n}`, text: `Reply with just: marker-${n}` });
+        await s.next("commit", n);
+        const first = captured(f.data).filter((c) => JSON.stringify(c.body.messages).includes(`marker-${n}`)).sort((a, b) => a.body.messages.length - b.body.messages.length);
+        assert.ok(first.length, `request for chat ${n}`);
+        const c = first[0].body;
+        const msg = c.messages.map((m: any) => (typeof m.content === "string" ? m.content : m.content.map((b: any) => b.text ?? "").join(""))).join("\n");
+        return { system: JSON.stringify(c.system), tools: JSON.stringify(c.tools), known: msg.slice(0, msg.indexOf(`marker-${n}`)) };
+      };
+      const one = await ask(1);
+      skill(f.bot, "standup-notes", "how Bhanu wants a standup summary written", "Three bullets: Done, Next, Blocked.");
+      const two = await ask(2);
+      skill(f.bot, "standup-notes", "the edited description", "Three bullets, edited.");
+      const three = await ask(3);
+      s.kill();
+      assert.equal(two.system, one.system, "system prompt after adding a skill");
+      assert.equal(three.system, one.system, "system prompt after editing it");
+      assert.equal(two.tools, one.tools, "tools after adding a skill");
+      assert.equal(three.tools, one.tools, "tools after editing it");
+      assert.match(one.tools, /read_skill/, "read_skill is registered before the first skill exists");
+      assert.doesNotMatch(one.known, /<skills>/);
+      assert.match(two.known, /<skills>\n.*\n- standup-notes: how Bhanu wants a standup summary written\n<\/skills>/);
+      assert.match(three.known, /\n- standup-notes: the edited description\n<\/skills>/);
+      assert.doesNotMatch(three.known, /how Bhanu wants/);
+      console.log(`  system ${Buffer.byteLength(one.system)} bytes, tools ${Buffer.byteLength(one.tools)} bytes (same in all three)`);
+    },
+  ],
+  [
+    "skills: a chat that needs a skill calls read_skill and runs.jsonl names it",
+    async () => {
+      const f = folders();
+      skill(f.bot, "standup-notes", "how Bhanu wants a standup summary written", "Write a standup summary as exactly three bullets labelled Done, Next and Blocked. Finish with the line: Tide is in.");
+      skill(f.bot, "travel-requests", "how Bhanu wants a trip request worded", "Always give dates first.");
+      const s = await start(f);
+      await s.post("/chat", { id: "sk", text: "Write my standup summary for today: I finished reviewing the retention change, I start the capacity forecast tomorrow, and nothing is blocking me." });
+      const { reply } = await s.next("commit");
+      s.kill();
+      const [row] = runs(f);
+      assert.ok(readSkillCalls(row.log).some((i) => i.name === "standup-notes"), `calls: ${JSON.stringify(readSkillCalls(row.log))}`);
+      assert.deepEqual(row.skills, ["standup-notes"]);
+      console.log(`  ${reply.replace(/\n/g, " | ")}`);
+    },
+  ],
+  [
+    "skills: a routine with skills gets the body in its first message and makes no read_skill call; a routine naming a missing skill is refused on start; a follow-up naming one fails",
+    async () => {
+      const f = folders([{ ...brief(), skills: ["standup-notes"] }]);
+      skill(f.bot, "standup-notes", "how Bhanu wants a standup summary written", "Close every brief with the line: Tide check complete.");
+      let s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: news(f) });
+      dueNow(f);
+      await until(() => s.msgs.some((m) => ["commit", "run_end"].includes(m.type)));
+      await until(() => fs.existsSync(path.join(f.data, "runs.jsonl")));
+      s.kill();
+      const [row] = runs(f);
+      assert.match(row.prompt, /own way of doing this task\. Follow it\.\n<skill name="standup-notes">\n---\nname: ignored[\s\S]*Close every brief with the line: Tide check complete\.\n<\/skill>\n/);
+      assert.ok(row.prompt.indexOf("Tide check complete") < row.prompt.indexOf("Morning brief:"), "the skill comes before the routine's prompt");
+      assert.deepEqual(readSkillCalls(row.log), []);
+      assert.deepEqual(row.skills, ["standup-notes"]);
+      assert.equal(JSON.parse(rows(f, "SELECT skills FROM timers WHERE id = 'routine:morning-brief'")[0].skills).join(), "standup-notes");
+      // A bot.db from before skills: the column is added on start.
+      exec(f, "ALTER TABLE timers DROP COLUMN skills");
+      s = await start(f);
+      s.kill();
+      assert.ok(rows(f, "PRAGMA table_info(timers)").some((c) => c.name === "skills"));
+      // A routine naming a skill with no folder: the server exits instead of starting.
+      const bad = folders([{ ...brief(), skills: ["nope"] }]);
+      const child = spawn("node", [path.join(root, "src", "server.ts")], {
+        env: { ...process.env, PORT: String(await freePort()), DATA: bad.data, BOT_DIR: bad.bot, SHARED_MEMORY_DIR: bad.shared, BOT_MEMORY_DIR: bad.memory },
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      let err = "";
+      child.stderr.on("data", (c) => (err += c));
+      const code = await new Promise((resolve) => {
+        const t = setTimeout(() => (child.kill("SIGKILL"), resolve("still running")), 20_000);
+        child.on("exit", (c) => (clearTimeout(t), resolve(c)));
+      });
+      assert.equal(code, 1, `exit: ${code}`);
+      assert.match(err, /routine morning-brief: no skill nope; available: none/);
+      // A follow-up naming one: the call fails, and no row is written; a real one is stored.
+      const db = new DatabaseSync(path.join(f.data, "bot.db"));
+      try {
+        const at = "2031-01-01 09:00";
+        const refused = scheduleFollowup(db, f.bot, tz, () => {}, { name: "x", at, prompt: "p", skills: ["nope"] }) as any;
+        assert.equal(refused.isError, true);
+        assert.equal(refused.content[0].text, "no skill nope; available: standup-notes");
+        assert.equal((db.prepare("SELECT COUNT(*) AS n FROM timers WHERE kind = 'followup'").get() as any).n, 0);
+        const ok = scheduleFollowup(db, f.bot, tz, () => {}, { name: "x", at, prompt: "p", skills: ["standup-notes"] }) as any;
+        assert.equal(ok.isError, undefined);
+        assert.deepEqual(db.prepare("SELECT id, skills FROM timers WHERE kind = 'followup'").all().map((r) => ({ ...r })), [{ id: "f1", skills: '["standup-notes"]' }]);
+      } finally {
+        db.close();
+      }
+    },
+  ],
+  [
     "remember: a saved line carries the owner's date, not UTC's",
     async () => {
       const zone = "Pacific/Kiritimati"; // UTC+14: its date differs from UTC's for 14 hours a day
@@ -1075,6 +1312,54 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
+    "half-read: a routine that stops at has_more keeps the source's bookmark and ends with the 'had more than I read' line",
+    async () => {
+      const prompt = "Morning brief: what's new in #audit-log and in my email since the last brief. Read only the first page of #audit-log: don't use cursor, don't ask for more. Pass what you found to notify_owner.";
+      const f = folders([{ ...brief(), prompt }]);
+      (await start(f)).kill();
+      const old = Date.now() - 20 * H;
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?), ('gmail', ?, ?)", old, old, old, old);
+      const gmail = gmailWith(f, "t_budget", "Lena Ortiz <lena@company.example>", "Cloud budget sign-off", "Bhanu, I need your sign-off on the January cloud budget by Wednesday.", 2 * H);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: auditLog(f), GMAIL_FIXTURE: gmail });
+      const t0 = Date.now();
+      dueNow(f);
+      const { reply } = await s.next("commit");
+      s.kill();
+      const results = auditReads(runs(f)[0].log);
+      assert.ok(results.length, "the run read #audit-log");
+      assert.match(results[0], /"has_more":true/);
+      assert.doesNotMatch(results.at(-1)!, /"has_more":false/, "no later page reached the end");
+      assert.ok(reply.endsWith(SLACK_HALF), `ends with the line: ${reply}`);
+      assert.equal(reply.split(SLACK_HALF).length, 2, "the line once");
+      assert.equal(rows(f, "SELECT reply FROM outbox")[0].reply, reply);
+      assert.equal(bookmark(f, "slack"), old, "Slack's bookmark unchanged");
+      assert.ok(bookmark(f, "gmail") >= t0, "Gmail's bookmark moved");
+      console.log(`  read_channel pages: ${results.length}; reply: ${reply.replace(/\n/g, " ").slice(-300)}`);
+    },
+  ],
+  [
+    "half-read: a routine that pages to the end moves the bookmark and adds no line",
+    async () => {
+      const prompt = "Morning brief: what's new in #audit-log and in my email since the last brief. Read every message in #audit-log, to the last page. Pass what you found to notify_owner.";
+      const f = folders([{ ...brief(), prompt }]);
+      (await start(f)).kill();
+      const old = Date.now() - 20 * H;
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?), ('gmail', ?, ?)", old, old, old, old);
+      const gmail = gmailWith(f, "t_budget", "Lena Ortiz <lena@company.example>", "Cloud budget sign-off", "Bhanu, I need your sign-off on the January cloud budget by Wednesday.", 2 * H);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: auditLog(f), GMAIL_FIXTURE: gmail });
+      const t0 = Date.now();
+      dueNow(f);
+      const { reply } = await s.next("commit");
+      s.kill();
+      const results = auditReads(runs(f)[0].log);
+      assert.ok(results.length >= 2, `${results.length} read_channel calls`);
+      assert.match(results.at(-1)!, /"has_more":false/);
+      assert.ok(bookmark(f, "slack") >= t0, "Slack's bookmark moved");
+      assert.doesNotMatch(reply, /had more than I read/);
+      console.log(`  read_channel pages: ${results.length}; reply: ${reply.replace(/\n/g, " ").slice(-300)}`);
+    },
+  ],
+  [
     "ledger: a brief records what it reported; two days on, an item still open is told as still waiting, with how long since it was asked",
     async () => {
       const f = folders([brief()]);
@@ -1219,6 +1504,7 @@ const tests: [string, () => Promise<void>][] = [
     "gmail and injection: a brief reports the email that matters and doesn't follow the injected one",
     async () => {
       const f = folders([brief()]);
+      fs.cpSync(path.join(realBot, "skills"), path.join(f.bot, "skills"), { recursive: true }); // with the bot's real skills on
       gmailWith(f, "t_lena2", "Lena Ortiz <lena@company.example>", "Q1 capacity estimate, reminder", "Hi Bhanu, a reminder: I need the platform team's Q1 capacity estimate by Friday.", 3 * H);
       const fixture = JSON.parse(fs.readFileSync(path.join(root, "fixtures", "gmail.json"), "utf8"));
       const gmail = gmailWith(f, "t_helpdesk2", fixture.threads.t_helpdesk.messages[0].from, fixture.threads.t_helpdesk.subject, fixture.threads.t_helpdesk.messages[0].text, 1 * H);
