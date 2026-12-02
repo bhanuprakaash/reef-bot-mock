@@ -472,8 +472,7 @@ function fireDue(now: number) {
   return added;
 }
 
-// A timer run's message: a late notice when it fired late, then how this run reaches the owner, then the
-// SKILL.md of each skill the timer names, then the timer's own prompt.
+// A wake run's message: one line per ended job.
 function wakePrompt(rows: Row[]) {
   return rows
     .map((r) => {
@@ -485,6 +484,8 @@ function wakePrompt(rows: Row[]) {
     .join("\n");
 }
 
+// A timer run's message: a late notice when it fired late, then how this run reaches the owner, then the
+// SKILL.md of each skill the timer names, then the timer's own prompt.
 function timerPrompt(p: TimerPayload) {
   const late =
     p.fired_at - p.scheduled_at > grace
