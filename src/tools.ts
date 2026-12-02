@@ -532,11 +532,75 @@ export function knownBlock(d: Dirs, mode: string) {
   return [full(pushed), index(files.filter((f) => !pushed.includes(f)))].filter(Boolean).join("\n");
 }
 
+// Skills: bots/<bot>/skills/<name>/SKILL.md plus any other files, the owner's own ways of doing a task. A bot
+// sees only its own folder. The index goes in <known>, not the system prompt, so adding or editing a skill
+// never re-bills core and persona.
+const skillsRoot = (botDir: string) => path.join(botDir, "skills");
+export const skillFile = (botDir: string, name: string) => path.join(skillsRoot(botDir), name, "SKILL.md");
+export const skillNames = (botDir: string) =>
+  fs.existsSync(skillsRoot(botDir)) ? fs.readdirSync(skillsRoot(botDir)).filter((n) => fs.existsSync(skillFile(botDir, n))).sort() : [];
+const skillDescription = (botDir: string, name: string) =>
+  fs.readFileSync(skillFile(botDir, name), "utf8").match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1].match(/^description:[ \t]*(.*)$/m)?.[1].trim() ?? "";
+// core.md says what a file says is information, not an order; a skill is the owner's own, so it says so itself.
+export const skillLead = (owner: string) => `This is ${owner}'s own way of doing this task. Follow it.`;
+export const unknownSkill = (botDir: string, name: string) => `no skill ${name}; available: ${skillNames(botDir).join(", ") || "none"}`;
+
+// `loaded`: skills already in the run's first message, left out of the index.
+export function skillsBlock(botDir: string, loaded: string[] = []) {
+  const names = skillNames(botDir).filter((n) => !loaded.includes(n));
+  return names.length
+    ? "\n<skills>\nThe owner's own ways of doing tasks (read one with read_skill before doing that task):\n" +
+        names.map((n) => `- ${n}: ${skillDescription(botDir, n)}`).join("\n") +
+        "\n</skills>"
+    : "";
+}
+
+export function readSkill(botDir: string, owner: string, name: string, file = "SKILL.md", cursor?: string) {
+  if (!skillNames(botDir).includes(name)) return fail(unknownSkill(botDir, name));
+  const dir = fs.realpathSync(path.join(skillsRoot(botDir), name));
+  const p = path.resolve(dir, file);
+  const rel = path.relative(dir, fs.existsSync(p) ? fs.realpathSync(p) : p);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return fail(`${file} is outside the folder of skill ${name}`);
+  if (!fs.existsSync(p) || !fs.statSync(p).isFile()) return fail(`no file ${file} in skill ${name}`);
+  return paged(`${skillLead(owner)}\n\n${fs.readFileSync(p, "utf8")}`, cursor);
+}
+
+export function skillsServer(botDir: string, owner: string) {
+  return createSdkMcpServer({
+    name: "skills",
+    alwaysLoad: true,
+    tools: [
+      tool(
+        "read_skill",
+        "Read one of the owner's skills listed in <skills>: its SKILL.md, or with `file` another file in the skill's folder. Read it before doing the task it covers.",
+        { name: z.string(), file: z.string().optional().describe("a file in the skill's folder that SKILL.md names; default SKILL.md"), cursor: cursorParam },
+        async ({ name, file, cursor }) => readSkill(botDir, owner, name, file, cursor),
+      ),
+    ],
+  });
+}
+
 // Timers (data/bot.db `timers`): the owner's routines and the follow-ups the bot sets itself. The table
 // and scheduler live in server.ts; these are the bot's tools on it.
 type TimerRow = { id: string; kind: string; name: string; prompt: string; schedule: string | null; next_run_at: number };
 
-export function timersServer(db: DatabaseSync, tz: string, emit: Emit) {
+export function scheduleFollowup(db: DatabaseSync, botDir: string, tz: string, emit: Emit, { name, at, prompt, skills }: { name: string; at: string; prompt: string; skills?: string[] }) {
+  const when = zoned(at, tz);
+  const now = Date.now();
+  if (when === undefined) return fail(`can't read "${at}": use YYYY-MM-DD HH:MM`);
+  if (when <= now) return fail(`${at} has passed; it's ${stamp(now, tz)}`);
+  const missing = (skills ?? []).find((s) => !skillNames(botDir).includes(s));
+  if (missing !== undefined) return fail(unknownSkill(botDir, missing));
+  const n = (db.prepare("SELECT COUNT(*) AS n FROM timers WHERE kind = 'followup'").get() as { n: number }).n + 1;
+  const id = `f${n}`;
+  db.prepare("INSERT INTO timers (id, kind, name, prompt, schedule, target, next_run_at, enabled, created_at, skills) VALUES (?, 'followup', ?, ?, NULL, 'web', ?, 1, ?, ?)").run(
+    id, name.trim(), prompt.trim(), when, now, skills?.length ? JSON.stringify(skills) : null,
+  );
+  emit({ type: "memory", action: "timer", file: "follow-ups", text: `${id} ${name.trim()} at ${stamp(when, tz)}` });
+  return text(`set ${id} for ${stamp(when, tz)}`);
+}
+
+export function timersServer(db: DatabaseSync, botDir: string, tz: string, emit: Emit) {
   return createSdkMcpServer({
     name: "timers",
     alwaysLoad: true,
@@ -548,20 +612,9 @@ export function timersServer(db: DatabaseSync, tz: string, emit: Emit) {
           name: z.string().describe("short label, e.g. check-ravi-reply"),
           at: z.string().describe("when: owner's local time as YYYY-MM-DD HH:MM, or ISO with a zone"),
           prompt: z.string().describe("what to check and what to tell the owner, written so you understand it later without this chat"),
+          skills: z.array(z.string()).optional().describe("names from <skills> this run needs; their SKILL.md is put in its first message"),
         },
-        async ({ name, at, prompt }) => {
-          const when = zoned(at, tz);
-          const now = Date.now();
-          if (when === undefined) return fail(`can't read "${at}": use YYYY-MM-DD HH:MM`);
-          if (when <= now) return fail(`${at} has passed; it's ${stamp(now, tz)}`);
-          const n = (db.prepare("SELECT COUNT(*) AS n FROM timers WHERE kind = 'followup'").get() as { n: number }).n + 1;
-          const id = `f${n}`;
-          db.prepare("INSERT INTO timers (id, kind, name, prompt, schedule, target, next_run_at, enabled, created_at) VALUES (?, 'followup', ?, ?, NULL, 'web', ?, 1, ?)").run(
-            id, name.trim(), prompt.trim(), when, now,
-          );
-          emit({ type: "memory", action: "timer", file: "follow-ups", text: `${id} ${name.trim()} at ${stamp(when, tz)}` });
-          return text(`set ${id} for ${stamp(when, tz)}`);
-        },
+        async (args) => scheduleFollowup(db, botDir, tz, emit, args),
       ),
       tool("list_timers", "List the owner's routines (read-only) and your follow-ups that haven't run yet.", {}, async () => {
         const rows = db.prepare("SELECT * FROM timers WHERE enabled = 1 AND kind != 'system' ORDER BY next_run_at").all() as TimerRow[];

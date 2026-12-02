@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { interval, loadBot, localDate, nextSlot, runTurn, stamp, type Emit } from "./bot.ts";
 import * as cards from "./approvals.ts";
-import { ensureMemory, loadGmail, loadSlack, meDuplicates, notifyServer, postMessage, saveTidyHashes, tidyChanged, tidyCode, timersBlock, timersServer, type Staged } from "./tools.ts";
+import { ensureMemory, loadGmail, loadSlack, meDuplicates, notifyServer, postMessage, saveTidyHashes, skillFile, skillLead, skillNames, skillsBlock, tidyChanged, tidyCode, timersBlock, timersServer, unknownSkill, type Staged } from "./tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
 const botDir = process.env.BOT_DIR ?? path.join(root, "bots", process.env.BOT ?? "catchup");
@@ -14,6 +14,10 @@ const bot = loadBot(botDir);
 const memoryDir = process.env.BOT_MEMORY_DIR ?? path.join(botDir, "memory");
 const sharedDir = process.env.SHARED_MEMORY_DIR ?? path.join(root, "memory");
 ensureMemory({ shared: sharedDir, bot: memoryDir });
+for (const name of skillNames(botDir)) {
+  const size = fs.readFileSync(skillFile(botDir, name), "utf8").length;
+  if (size > 8_000) console.error(`warning: skill ${name}: SKILL.md is ${size} characters, over 8000; move detail to other files in its folder`);
+}
 const store = { dir: path.join(dataDir, "approvals"), memoryDir, sharedDir, owner: bot.owner };
 const memoryMode: string = process.env.MEMORY ?? bot.memoryMode;
 const runsFile = path.join(dataDir, "runs.jsonl");
@@ -31,9 +35,9 @@ db.exec(`
   );
 `);
 // bot.db files from before timers: add the new columns; everything so far came from and went to the web chat.
-const addColumn = (table: string, column: string) => {
+const addColumn = (table: string, column: string, fallback = "'web'") => {
   if (!(db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column))
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT DEFAULT 'web'`);
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT DEFAULT ${fallback}`);
 };
 addColumn("outbox", "target");
 addColumn("events", "surface");
@@ -45,22 +49,25 @@ db.exec(`CREATE TABLE IF NOT EXISTS timers (
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, prompt TEXT NOT NULL, schedule TEXT,
   target TEXT DEFAULT 'web', next_run_at INTEGER, enabled INTEGER DEFAULT 1, created_at INTEGER NOT NULL, last_run_at INTEGER
 )`);
+addColumn("timers", "skills", "NULL"); // JSON array of skill names, or NULL
 const tidySchedule = "daily 03:00";
-type Timer = { id: string; kind: "routine" | "followup" | "system"; name: string; prompt: string; schedule: string | null; target: string; next_run_at: number; enabled: number };
+type Timer = { id: string; kind: "routine" | "followup" | "system"; name: string; prompt: string; schedule: string | null; target: string; next_run_at: number; enabled: number; skills: string | null };
 {
   const now = Date.now();
   const ids = new Set<string>();
   for (const r of bot.routines ?? []) {
+    const missing = (r.skills ?? []).find((s) => !skillNames(botDir).includes(s));
+    if (missing !== undefined) throw new Error(`routine ${r.name}: ${unknownSkill(botDir, missing)}`);
     const id = `routine:${r.name}`;
     ids.add(id);
     const old = db.prepare("SELECT schedule, enabled FROM timers WHERE id = ?").get(id) as { schedule: string; enabled: number } | undefined;
     // A routine keeps its next time unless its schedule changed or it was off.
     const next = old && old.schedule === r.schedule && old.enabled ? undefined : nextSlot(r.schedule, now, bot.timezone);
     db.prepare(
-      `INSERT INTO timers (id, kind, name, prompt, schedule, target, next_run_at, enabled, created_at) VALUES (?, 'routine', ?, ?, ?, ?, ?, 1, ?)
-       ON CONFLICT (id) DO UPDATE SET prompt = excluded.prompt, schedule = excluded.schedule, target = excluded.target, enabled = 1,
+      `INSERT INTO timers (id, kind, name, prompt, schedule, target, next_run_at, enabled, created_at, skills) VALUES (?, 'routine', ?, ?, ?, ?, ?, 1, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET prompt = excluded.prompt, schedule = excluded.schedule, target = excluded.target, skills = excluded.skills, enabled = 1,
          next_run_at = COALESCE(?, next_run_at)`,
-    ).run(id, r.name, r.prompt, r.schedule, r.target ?? "web", next ?? 0, now, next ?? null);
+    ).run(id, r.name, r.prompt, r.schedule, r.target ?? "web", next ?? 0, now, r.skills?.length ? JSON.stringify(r.skills) : null, next ?? null);
   }
   for (const { id } of db.prepare("SELECT id FROM timers WHERE kind = 'routine' AND enabled = 1").all() as { id: string }[])
     if (!ids.has(id)) db.prepare("UPDATE timers SET enabled = 0 WHERE id = ?").run(id);
@@ -106,6 +113,7 @@ const sentences: Record<string, (i: any) => string> = {
   remember: () => "Updating your notes…",
   edit_memory: () => "Updating your notes…",
   read_progress: () => "Opening a saved draft…",
+  read_skill: () => "Opening one of your skills…",
   save_progress: () => "Saving a draft…",
   drop_progress: () => "Removing a draft…",
   send_message: (i) => `Preparing a message to ${channel(i)} for your approval…`,
@@ -200,11 +208,11 @@ async function run(runId: string, rows: Row[]) {
       history,
       prompt,
       pending: cards.pendingBlock(store),
-      extraKnown: timersBlock(db, bot.timezone) + (timer?.kind === "routine" ? bookmarksBlock(started) : "") + (timer ? ledgerBlock(open) : ""),
+      extraKnown: timersBlock(db, bot.timezone) + skillsBlock(botDir, timer?.skills) + (timer?.kind === "routine" ? bookmarksBlock(started) : "") + (timer ? ledgerBlock(open) : ""),
       emit,
       signal: abort.signal,
       cacheTtl: timer ? "5m" : "1h",
-      extraMcpServers: { timers: timersServer(db, bot.timezone, emit), ...(timer ? { owner: notifyServer(bot.owner, staged, open.map((r) => r.stable_id)) } : {}) },
+      extraMcpServers: { timers: timersServer(db, botDir, bot.timezone, emit), ...(timer ? { owner: notifyServer(bot.owner, staged, open.map((r) => r.stable_id)) } : {}) },
       approve: (id, tool, input) => {
         cards.create(store, id, input);
         emit({ type: "approval", id, tool, input });
@@ -219,7 +227,10 @@ async function run(runId: string, rows: Row[]) {
     const usd = (result?.total_cost_usd ?? 0) - (sessionId === prev?.id ? prev.usd : 0);
     // memory: bytes per file after the run, to measure growth (test/stats.ts).
     const memory = { shared: bytes(sharedDir), bot: bytes(memoryDir) };
-    fs.appendFileSync(runsFile, JSON.stringify({ at: new Date().toISOString(), run_id: runId, source: rows[0].source, session: sessionId, prompt, memoryMode, model: bot.model, usd, rolled, memory, log }) + "\n");
+    // Skills loaded: the timer's own, and those read_skill was called for.
+    const calls = log.flatMap((m) => (m.type === "assistant" ? m.message.content : [])).filter((b: any) => b.type === "tool_use" && b.name === "mcp__skills__read_skill").map((b: any) => b.input.name);
+    const skills = [...new Set([...(timer?.skills ?? []), ...calls])].filter((n) => skillNames(botDir).includes(n)).sort();
+    fs.appendFileSync(runsFile, JSON.stringify({ at: new Date().toISOString(), run_id: runId, source: rows[0].source, session: sessionId, prompt, memoryMode, model: bot.model, usd, rolled, memory, skills, log }) + "\n");
     if (abort.signal.aborted) throw new Error("stopped");
     if (result?.subtype !== "success") throw new Error(result?.subtype ?? "no result");
     if (result.is_error) throw new Error(result.result || "error");
@@ -303,7 +314,7 @@ async function tidy(runId: string, abort: AbortController) {
     }
     await saveTidyHashes(dirs);
     const memory = { shared: bytes(sharedDir), bot: bytes(memoryDir) };
-    fs.appendFileSync(runsFile, JSON.stringify({ at: new Date().toISOString(), run_id: runId, source: "timer", label: "Memory tidy", tidy: { files }, prompt: files.length ? prompt(files) : "", memoryMode, model: bot.model, usd, rolled: false, memory, log }) + "\n");
+    fs.appendFileSync(runsFile, JSON.stringify({ at: new Date().toISOString(), run_id: runId, source: "timer", label: "Memory tidy", tidy: { files }, prompt: files.length ? prompt(files) : "", memoryMode, model: bot.model, usd, rolled: false, memory, skills: [], log }) + "\n");
     db.prepare("UPDATE events SET status = 'done', updated_at = ? WHERE run_id = ?").run(Date.now(), runId);
     broadcast({ type: "run_end", run_id: runId });
   } catch (err) {
@@ -415,7 +426,7 @@ function deliver(row: { run_id: string; reply: string; target: string } & Record
 
 // ---- Scheduler -----------------------------------------------------------------------------------
 
-type TimerPayload = { timer_id: string; kind: "routine" | "followup" | "system"; name: string; prompt: string; target: string; scheduled_at: number; fired_at: number };
+type TimerPayload = { timer_id: string; kind: "routine" | "followup" | "system"; name: string; prompt: string; target: string; skills?: string[]; scheduled_at: number; fired_at: number };
 const grace = Number(process.env.TIMER_GRACE_MIN ?? 5) * 60_000;
 
 // Due timers become events, in one transaction with moving each timer on. No backfill: a routine fires
@@ -429,7 +440,7 @@ function fireDue(now: number) {
       if (t.schedule) for (let n; (n = nextSlot(t.schedule, slot, bot.timezone, slot)) <= now; ) slot = n;
       if (t.schedule && now - slot > interval(t.schedule) / 2) console.log(`skipped ${t.id}: due ${new Date(slot).toISOString()}, too late`);
       else {
-        const payload: TimerPayload = { timer_id: t.id, kind: t.kind, name: t.name, prompt: t.prompt, target: t.target, scheduled_at: slot, fired_at: now };
+        const payload: TimerPayload = { timer_id: t.id, kind: t.kind, name: t.name, prompt: t.prompt, target: t.target, ...(t.skills ? { skills: JSON.parse(t.skills) } : {}), scheduled_at: slot, fired_at: now };
         added += Number(
           db
             .prepare("INSERT OR IGNORE INTO events (source, source_id, payload, status, attempts, created_at, updated_at) VALUES ('timer', ?, ?, 'pending', 0, ?, ?)")
@@ -445,14 +456,15 @@ function fireDue(now: number) {
 }
 
 // A timer run's message: a late notice when it fired late, then how this run reaches the owner, then the
-// timer's own prompt.
+// SKILL.md of each skill the timer names, then the timer's own prompt.
 function timerPrompt(p: TimerPayload) {
   const late =
     p.fired_at - p.scheduled_at > grace
       ? `[Scheduled for ${stamp(p.scheduled_at, bot.timezone)}; running late at ${stamp(p.fired_at, bot.timezone)} (Mac was asleep/offline). Mention briefly that this is late.]\n`
       : "";
   const how = `[${p.kind === "routine" ? "Routine" : "Follow-up"} "${p.name}". ${bot.owner} isn't in the chat: call notify_owner only when there is something worth telling them; if nothing changed, finish without calling it.]`;
-  return `${late}${how}\n${p.prompt}`;
+  const skills = (p.skills ?? []).map((n) => `${skillLead(bot.owner)}\n<skill name="${n}">\n${fs.readFileSync(skillFile(botDir, n), "utf8").trim()}\n</skill>\n`).join("");
+  return `${late}${how}\n${skills}${p.prompt}`;
 }
 
 // On start and every TIMER_POLL_MS (10 s); after the Mac sleeps, the first tick on wake catches up.

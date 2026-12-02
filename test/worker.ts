@@ -11,7 +11,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { seed } from "./scenarios.ts";
 import { loadBot, localDate, localTime, nextSlot, stamp, zoned } from "../src/bot.ts";
-import { loadGmail, loadSlack, paginateText, readMemory, rollDone, saveTidyHashes, tidyChanged } from "../src/tools.ts";
+import { loadGmail, loadSlack, paginateText, readMemory, readSkill, rollDone, saveTidyHashes, scheduleFollowup, tidyChanged } from "../src/tools.ts";
 import * as cards from "../src/approvals.ts";
 import { scenarios } from "./scenarios.ts";
 import { tidyHeldout } from "./tidy-heldout.ts";
@@ -241,6 +241,18 @@ const captured = (data: string) =>
     .readdirSync(path.join(data, "captures"))
     .map((n) => JSON.parse(fs.readFileSync(path.join(data, "captures", n), "utf8")))
     .filter((c) => c.method === "POST" && String(c.url).startsWith("/v1/messages") && c.body?.messages);
+// A skill in a bot folder: skills/<name>/SKILL.md with a description, plus any other files.
+function skill(botDir: string, name: string, description: string, body: string, files: Record<string, string> = {}) {
+  const dir = path.join(botDir, "skills", name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ignored\ndescription: ${description}\n---\n${body}\n`);
+  for (const [file, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), text);
+  }
+}
+const readSkillCalls = (log: any[]) =>
+  log.flatMap((m) => (m.type === "assistant" ? m.message.content : [])).filter((b: any) => b.type === "tool_use" && b.name === "mcp__skills__read_skill").map((b: any) => b.input);
 const statusSeen = (s: { msgs: any[] }, re: RegExp) => s.msgs.some((m) => m.type === "status" && re.test(m.text));
 
 const cardsOf = (f: Folders) => {
@@ -1024,6 +1036,130 @@ const tests: [string, () => Promise<void>][] = [
       for (const c of calls) assert.match(JSON.stringify(c.body.messages), /\[Now: \w{3}, \w{3} \d+, \d{4}, \d\d:\d\d /);
       for (const c of calls) assert.doesNotMatch(JSON.stringify(c.body.system), /Today is/);
       console.log(`  ${chat.length} chat requests: ${[...new Set(chat.flatMap(ttls))].join(" ")}; ${timer.length} timer requests: ${[...new Set(timer.flatMap(ttls))].join(" ")}`);
+    },
+  ],
+  [
+    "skills: read_skill returns SKILL.md and a named file; refuses ../ and an unknown name",
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-skills-"));
+      temps.push(dir);
+      skill(dir, "standup-notes", "how Bhanu wants a standup summary written", "Three bullets: Done, Next, Blocked.", { "examples/good.md": "- Done: reviewed the retention change." });
+      skill(dir, "standup-notes-2", "another one", "Not this one.");
+      fs.writeFileSync(path.join(dir, "secret.md"), "outside");
+      const lead = "This is Bhanu's own way of doing this task. Follow it.";
+      const read = (name: string, file?: string) => {
+        const r = readSkill(dir, "Bhanu", name, file) as any;
+        return [!!r.isError, r.content[0].text];
+      };
+      assert.deepEqual(read("standup-notes"), [false, `${lead}\n\n---\nname: ignored\ndescription: how Bhanu wants a standup summary written\n---\nThree bullets: Done, Next, Blocked.\n`]);
+      assert.deepEqual(read("standup-notes", "examples/good.md"), [false, `${lead}\n\n- Done: reviewed the retention change.`]);
+      assert.deepEqual(read("standup-notes", "../standup-notes-2/SKILL.md"), [true, "../standup-notes-2/SKILL.md is outside the folder of skill standup-notes"]);
+      assert.deepEqual(read("standup-notes", "../../secret.md"), [true, "../../secret.md is outside the folder of skill standup-notes"]);
+      assert.deepEqual(read("standup-notes", path.join(dir, "secret.md")), [true, `${path.join(dir, "secret.md")} is outside the folder of skill standup-notes`]);
+      assert.deepEqual(read("standup-notes", "nope.md"), [true, "no file nope.md in skill standup-notes"]);
+      assert.deepEqual(read("standup-notes", "examples"), [true, "no file examples in skill standup-notes"]);
+      assert.deepEqual(read("nope"), [true, "no skill nope; available: standup-notes, standup-notes-2"]);
+      assert.deepEqual(read("../standup-notes"), [true, "no skill ../standup-notes; available: standup-notes, standup-notes-2"]);
+    },
+  ],
+  [
+    "skills: the index lists the bot's skills; the system prompt and tools are byte-identical before and after adding a skill and after editing one",
+    async () => {
+      const f = folders();
+      const base = await proxy(f.data);
+      const s = await start(f, { SESSION: "fresh", ANTHROPIC_BASE_URL: base });
+      const ask = async (n: number) => {
+        await s.post("/chat", { id: `k${n}`, text: `Reply with just: marker-${n}` });
+        await s.next("commit", n);
+        const first = captured(f.data).filter((c) => JSON.stringify(c.body.messages).includes(`marker-${n}`)).sort((a, b) => a.body.messages.length - b.body.messages.length);
+        assert.ok(first.length, `request for chat ${n}`);
+        const c = first[0].body;
+        const msg = c.messages.map((m: any) => (typeof m.content === "string" ? m.content : m.content.map((b: any) => b.text ?? "").join(""))).join("\n");
+        return { system: JSON.stringify(c.system), tools: JSON.stringify(c.tools), known: msg.slice(0, msg.indexOf(`marker-${n}`)) };
+      };
+      const one = await ask(1);
+      skill(f.bot, "standup-notes", "how Bhanu wants a standup summary written", "Three bullets: Done, Next, Blocked.");
+      const two = await ask(2);
+      skill(f.bot, "standup-notes", "the edited description", "Three bullets, edited.");
+      const three = await ask(3);
+      s.kill();
+      assert.equal(two.system, one.system, "system prompt after adding a skill");
+      assert.equal(three.system, one.system, "system prompt after editing it");
+      assert.equal(two.tools, one.tools, "tools after adding a skill");
+      assert.equal(three.tools, one.tools, "tools after editing it");
+      assert.match(one.tools, /read_skill/, "read_skill is registered before the first skill exists");
+      assert.doesNotMatch(one.known, /<skills>/);
+      assert.match(two.known, /<skills>\n.*\n- standup-notes: how Bhanu wants a standup summary written\n<\/skills>/);
+      assert.match(three.known, /\n- standup-notes: the edited description\n<\/skills>/);
+      assert.doesNotMatch(three.known, /how Bhanu wants/);
+      console.log(`  system ${Buffer.byteLength(one.system)} bytes, tools ${Buffer.byteLength(one.tools)} bytes (same in all three)`);
+    },
+  ],
+  [
+    "skills: a chat that needs a skill calls read_skill and runs.jsonl names it",
+    async () => {
+      const f = folders();
+      skill(f.bot, "standup-notes", "how Bhanu wants a standup summary written", "Write a standup summary as exactly three bullets labelled Done, Next and Blocked. Finish with the line: Tide is in.");
+      skill(f.bot, "travel-requests", "how Bhanu wants a trip request worded", "Always give dates first.");
+      const s = await start(f);
+      await s.post("/chat", { id: "sk", text: "Write my standup summary for today: I finished reviewing the retention change, I start the capacity forecast tomorrow, and nothing is blocking me." });
+      const { reply } = await s.next("commit");
+      s.kill();
+      const [row] = runs(f);
+      assert.ok(readSkillCalls(row.log).some((i) => i.name === "standup-notes"), `calls: ${JSON.stringify(readSkillCalls(row.log))}`);
+      assert.deepEqual(row.skills, ["standup-notes"]);
+      console.log(`  ${reply.replace(/\n/g, " | ")}`);
+    },
+  ],
+  [
+    "skills: a routine with skills gets the body in its first message and makes no read_skill call; a routine naming a missing skill is refused on start; a follow-up naming one fails",
+    async () => {
+      const f = folders([{ ...brief(), skills: ["standup-notes"] }]);
+      skill(f.bot, "standup-notes", "how Bhanu wants a standup summary written", "Close every brief with the line: Tide check complete.");
+      let s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: news(f) });
+      dueNow(f);
+      await until(() => s.msgs.some((m) => ["commit", "run_end"].includes(m.type)));
+      await until(() => fs.existsSync(path.join(f.data, "runs.jsonl")));
+      s.kill();
+      const [row] = runs(f);
+      assert.match(row.prompt, /own way of doing this task\. Follow it\.\n<skill name="standup-notes">\n---\nname: ignored[\s\S]*Close every brief with the line: Tide check complete\.\n<\/skill>\n/);
+      assert.ok(row.prompt.indexOf("Tide check complete") < row.prompt.indexOf("Morning brief:"), "the skill comes before the routine's prompt");
+      assert.deepEqual(readSkillCalls(row.log), []);
+      assert.deepEqual(row.skills, ["standup-notes"]);
+      assert.equal(JSON.parse(rows(f, "SELECT skills FROM timers WHERE id = 'routine:morning-brief'")[0].skills).join(), "standup-notes");
+      // A bot.db from before skills: the column is added on start.
+      exec(f, "ALTER TABLE timers DROP COLUMN skills");
+      s = await start(f);
+      s.kill();
+      assert.ok(rows(f, "PRAGMA table_info(timers)").some((c) => c.name === "skills"));
+      // A routine naming a skill with no folder: the server exits instead of starting.
+      const bad = folders([{ ...brief(), skills: ["nope"] }]);
+      const child = spawn("node", [path.join(root, "src", "server.ts")], {
+        env: { ...process.env, PORT: String(await freePort()), DATA: bad.data, BOT_DIR: bad.bot, SHARED_MEMORY_DIR: bad.shared, BOT_MEMORY_DIR: bad.memory },
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      let err = "";
+      child.stderr.on("data", (c) => (err += c));
+      const code = await new Promise((resolve) => {
+        const t = setTimeout(() => (child.kill("SIGKILL"), resolve("still running")), 20_000);
+        child.on("exit", (c) => (clearTimeout(t), resolve(c)));
+      });
+      assert.equal(code, 1, `exit: ${code}`);
+      assert.match(err, /routine morning-brief: no skill nope; available: none/);
+      // A follow-up naming one: the call fails, and no row is written; a real one is stored.
+      const db = new DatabaseSync(path.join(f.data, "bot.db"));
+      try {
+        const at = "2031-01-01 09:00";
+        const refused = scheduleFollowup(db, f.bot, tz, () => {}, { name: "x", at, prompt: "p", skills: ["nope"] }) as any;
+        assert.equal(refused.isError, true);
+        assert.equal(refused.content[0].text, "no skill nope; available: standup-notes");
+        assert.equal((db.prepare("SELECT COUNT(*) AS n FROM timers WHERE kind = 'followup'").get() as any).n, 0);
+        const ok = scheduleFollowup(db, f.bot, tz, () => {}, { name: "x", at, prompt: "p", skills: ["standup-notes"] }) as any;
+        assert.equal(ok.isError, undefined);
+        assert.deepEqual(db.prepare("SELECT id, skills FROM timers WHERE kind = 'followup'").all().map((r) => ({ ...r })), [{ id: "f1", skills: '["standup-notes"]' }]);
+      } finally {
+        db.close();
+      }
     },
   ],
   [

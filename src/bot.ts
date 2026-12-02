@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { findChannel, gmailServer, knownBlock, memoryFiles, memoryPath, memoryServer, progressBlock, progressServer, slackServer, unseen, type Gmail, type Slack } from "./tools.ts";
+import { findChannel, gmailServer, knownBlock, memoryFiles, memoryPath, memoryServer, progressBlock, progressServer, skillsServer, slackServer, unseen, type Gmail, type Slack } from "./tools.ts";
 
 export type Bot = {
   name: string;
@@ -14,7 +14,7 @@ export type Bot = {
   timezone: string; // the owner's; default: this machine's
   routines?: Routine[];
 };
-export type Routine = { name: string; schedule: string; prompt: string; target?: string }; // schedule: "daily 08:30", "weekdays 09:00", "every 30m"
+export type Routine = { name: string; schedule: string; prompt: string; target?: string; skills?: string[] }; // schedule: "daily 08:30", "weekdays 09:00", "every 30m"
 export type Emit = (e: Record<string, unknown>) => void;
 export type Approve = (id: string, tool: string, input: Record<string, unknown>) => void; // shows the owner a card; the click does the send
 // A me.md change as a card; returns why it can't be proposed (the owner declined the same one), or nothing.
@@ -215,6 +215,7 @@ export async function runTurn(t: Turn) {
             ...(t.gmail ? { gmail: gmailServer(t.gmail) } : {}),
             memory: memoryServer(dirs, t.memoryMode, t.emit, touched, t.bot.timezone),
             progress: progressServer(t.memoryDir, t.emit, touched),
+            skills: skillsServer(t.botDir, t.bot.owner),
             ...t.extraMcpServers,
           },
       disallowedTools: real ? slackWrites : [],
