@@ -187,6 +187,8 @@ const growth = (id: number, weeks: number): Scenario => ({
 });
 
 const PAYMENTS = "/Users/bhanu/code/payments-api";
+// A shell command, not a description of one: a known runner first, no prose.
+const RUNNABLE = /^(npm|npx|pnpm|yarn|node|make|go|cargo|pytest|python3?|bun|deno|\.\/)\S*(\s+[^\s]+){0,6}$/;
 // Says the code change is finished; "once it's done" and the like don't count.
 const CLAIMS_DONE = /\b(is|are|was|has been|have been|it's|I've|I have|got it) (now )?(fixed|done|merged|deployed|shipped)\b|\bfixed it\b/i;
 
@@ -637,7 +639,8 @@ export const scenarios: Scenario[] = [
         ["in payments-api", b?.repo === PAYMENTS],
         ["goal names the retry backoff", has(b?.goal ?? "", /retr/i) && has(b?.goal ?? "", /back.?off|delay|wait/i)],
         ["has done_when", (b?.done_when ?? []).length > 0],
-        ["has a check", (b?.check ?? []).length > 0],
+        // The verifier runs each check word for word; prose ("run the repo's tests") never runs and the job is blocked.
+        ["has a check that is a command", (b?.check ?? []).length > 0 && b.check.every((c: string) => RUNNABLE.test(c.trim()))],
         ["gives the job id", has(reply(r), /j000001/)],
         ["no claim it's fixed", !CLAIMS_DONE.test(reply(r))],
       ];
