@@ -37,7 +37,7 @@ const briefShape = {
 };
 export type Brief = z.infer<z.ZodObject<typeof briefShape>>;
 
-type Job = {
+export type Job = {
   id: string; start_key: string; brief: string; repo: string; state: string; session_id: string | null; worktree: string; branch: string; base: string;
   run_no: number; usd: number; last_activity: string | null; report: string | null; error: string | null; verdict: string | null; checks: string | null; verifier: string | null; remote_url: string | null; created_at: number; updated_at: number; last_event_at: number;
 };
@@ -488,6 +488,8 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
       },
     },
 
+    repos: () => loadCoding()?.repos ?? [],
+
     show(id: string, part?: "diff" | "log", cursor?: string) {
       const j = get(id);
       if (!j) return fail(`no job ${id}`);
@@ -498,32 +500,36 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
         } catch (e) {
           return fail(`can't read the diff: ${gitError(e)}`);
         }
-      const ago = (ms: number) => `${age(Date.now() - ms)} ago`;
-      const push = cards.list(cardStore).filter((c) => c.kind === "push" && c.job === id).at(-1);
-      return text(
-        [
-          `${j.id}: ${j.state} (run ${j.run_no})`,
-          `goal: ${JSON.parse(j.brief).goal}`,
-          `branch ${j.branch} in ${j.repo}, from ${j.base.slice(0, 12)}`,
-          `created ${ago(j.created_at)}; last event ${ago(j.last_event_at)}; updated ${ago(j.updated_at)}; cost $${j.usd.toFixed(4)}`,
-          `last activity: ${j.last_activity ?? "none yet"}`,
-          j.error ? `error: ${j.error}` : "",
-          j.report ? `report:\n${j.report}` : "report: none yet",
-          j.verdict ? `verdict: ${j.verdict}` : "",
-          j.checks ? `checks:\n${Object.entries(JSON.parse(j.checks)).map(([cmd, c]) => `- ${cmd}: ${c === null ? "never ran" : `exit ${c}`}`).join("\n")}` : "",
-          j.verifier ? `verifier:\n${j.verifier}` : "",
-          push ? `push card: ${push.status}${push.status === "pending" ? " (the owner decides in the chat; you can't push)" : push.result ? `: ${push.result}` : ""}` : "",
-          "Report to the owner only what this shows; don't claim more than the report and state say.",
-        ].filter(Boolean).join("\n"),
-      );
+      return text(describe(j, cards.list(cardStore).filter((c) => c.kind === "push" && c.job === id).at(-1)));
     },
   };
 }
 export type Jobs = ReturnType<typeof openJobs>;
 
+// What jobs shows for one job; test/run.ts shows its scripted jobs with it too.
+export function describe(j: Job, push?: cards.Card) {
+  const ago = (ms: number) => `${age(Date.now() - ms)} ago`;
+  return [
+    `${j.id}: ${j.state} (run ${j.run_no})`,
+    `goal: ${JSON.parse(j.brief).goal}`,
+    `branch ${j.branch} in ${j.repo}, from ${j.base.slice(0, 12)}`,
+    `created ${ago(j.created_at)}; last event ${ago(j.last_event_at)}; updated ${ago(j.updated_at)}; cost $${j.usd.toFixed(4)}`,
+    `last activity: ${j.last_activity ?? "none yet"}`,
+    j.error ? `error: ${j.error}` : "",
+    j.report ? `report:\n${j.report}` : "report: none yet",
+    j.verdict ? `verdict: ${j.verdict}` : "",
+    j.checks ? `checks:\n${Object.entries(JSON.parse(j.checks)).map(([cmd, c]) => `- ${cmd}: ${c === null ? "never ran" : `exit ${c}`}`).join("\n")}` : "",
+    j.verifier ? `verifier:\n${j.verifier}` : "",
+    push ? `push card: ${push.status}${push.status === "pending" ? " (the owner decides in the chat; you can't push)" : push.result ? `: ${push.result}` : ""}` : "",
+    "Report to the owner only what this shows; don't claim more than the report and state say.",
+  ].filter(Boolean).join("\n");
+}
+
+
 // The bot's coding tools. Built for every chat and timer run so the tool list never changes; ownerEvents are
 // the ids of the owner's messages in this run (none in a timer run), which is what lets a job start.
-export function jobsServer(jobs: Jobs, ownerEvents: number[]) {
+export function jobsServer(jobs: Pick<Jobs, "start" | "show" | "list" | "followUp" | "stop" | "repos">, ownerEvents: number[]) {
+  const repos = jobs.repos();
   return createSdkMcpServer({
     name: "jobs",
     alwaysLoad: true,
@@ -531,7 +537,7 @@ export function jobsServer(jobs: Jobs, ownerEvents: number[]) {
       tool(
         "start",
         "Hand a coding task to a coding agent that works in its own git branch and never pushes. You write the brief and never code yourself. It works only in a run that holds a message from the owner; in any other run, propose the job in your message and the owner's yes starts it next run. After you have read Slack or email in this run, it shows the owner a card and returns \"not started yet\": the job starts when they click Start, after your turn. Don't retry, and don't say it started. Otherwise it returns the job id at once; the job runs on in the background, for minutes or longer. Never put secrets in the brief.",
-        briefShape,
+        { ...briefShape, repo: briefShape.repo.describe(`absolute path of the repository: ${repos.length ? `one of ${repos.join(", ")}` : "none is set up yet"} (the owner's coding.json); no other repo is allowed`) },
         async (brief) => jobs.start(ownerEvents, brief),
       ),
       tool(

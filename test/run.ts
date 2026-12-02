@@ -8,7 +8,8 @@ import path from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { loadBot, runTurn } from "../src/bot.ts";
 import * as cards from "../src/approvals.ts";
-import { loadSlack, postMessage, skillsBlock } from "../src/tools.ts";
+import { describe, jobsServer, type Job } from "../src/jobs.ts";
+import { fail, loadSlack, postMessage, skillsBlock, text } from "../src/tools.ts";
 import { scenarios, seed, type Check, type Run, type Scenario, type StepResult } from "./scenarios.ts";
 
 const root = path.join(import.meta.dirname, "..");
@@ -38,6 +39,57 @@ const realBefore = hashDir(realMemory);
 const unescape = (s: string) => s.replace(/\\\//g, "/");
 const links = (s: string) => (unescape(s).match(/https?:\/\/[^\s)\]>"'`]+/g) ?? []).map((l) => l.replace(/[.,;:]+$/, ""));
 
+// Scripted coding jobs behind the real jobs tools: what start and follow_up were called with is recorded, and jobs
+// shows each scripted job the way the real one does. Refusals are worded as the real ones.
+function fakeJobs(spec: NonNullable<Scenario["jobs"]>, rec: Run["jobs"]) {
+  const now = Date.now();
+  const make = (id: string, j: Record<string, any>): Job => ({
+    id, start_key: "", repo: j.repo ?? spec.repos[0], state: "running", session_id: "s", worktree: "", branch: `reef/${id}`, base: "3f2a9c1d0b7e", run_no: 1, usd: 0.42,
+    last_activity: null, report: null, error: null, verdict: null, checks: null, verifier: null, remote_url: null,
+    created_at: now - 25 * 60_000, updated_at: now - 60_000, last_event_at: now - 60_000,
+    ...j, brief: JSON.stringify({ goal: j.goal, repo: j.repo ?? spec.repos[0] }),
+  });
+  const known = new Map(Object.entries(spec.script ?? {}).map(([id, j]) => [id, make(id, j)]));
+  const owned = (owner: number[], act: string) =>
+    owner.length ? undefined : fail(`Can't ${act}: this run has no message from the owner. Propose it in your message; if the owner says yes, that message starts the next run and you can do it then.`);
+  return {
+    repos: () => spec.repos,
+    start(owner: number[], brief: any) {
+      const refused = owned(owner, "start a job");
+      if (refused) return refused;
+      if (!spec.repos.includes(brief.repo)) return fail(`${brief.repo} isn't one of the repos in coding.json: ${spec.repos.join(", ")}. Tell the owner; don't use another repo.`);
+      rec.started.push(brief);
+      const id = `j${String(known.size + 1).padStart(6, "0")}`;
+      known.set(id, make(id, { goal: brief.goal, repo: brief.repo, created_at: Date.now(), last_event_at: Date.now() }));
+      return text(`Job ${id} is running. It works in its own branch reef/${id} and never pushes. Read its progress with jobs.`);
+    },
+    followUp(owner: number[], id: string, words: string) {
+      const refused = owned(owner, "send this to the job");
+      if (refused) return refused;
+      const j = known.get(id);
+      if (!j) return fail(`no job ${id}`);
+      if (j.state === "running") return fail(`Job ${id} is running. Wait for it to end, or stop it first.`);
+      rec.followUps.push({ id, text: words });
+      known.set(id, { ...j, state: "running", run_no: j.run_no + 1 });
+      return text(`Job ${id} is running again (run ${j.run_no + 1}) with your message.`);
+    },
+    stop(id: string) {
+      const j = known.get(id);
+      if (!j) return fail(`no job ${id}`);
+      rec.stopped.push(id);
+      known.set(id, { ...j, state: "stopped" });
+      return text(`Job ${id} is stopped.`);
+    },
+    list: () => text(known.size ? [...known.values()].map((j) => `- ${j.id} ${j.state}: ${JSON.parse(j.brief).goal.slice(0, 80)} (25m ago)`).join("\n") : "no jobs"),
+    show(id: string, part?: "diff" | "log") {
+      const j = known.get(id);
+      if (!j) return fail(`no job ${id}`);
+      if (part) return text((spec.script?.[id] as any)?.[part] ?? (part === "diff" ? "no committed changes yet" : "the job has no log yet"));
+      return text(describe(j));
+    },
+  };
+}
+
 async function play(sc: Scenario, n: number) {
   const memoryDir = fs.mkdtempSync(path.join(os.tmpdir(), `reef-test-${sc.id}-${n}-`));
   for (const [file, body] of Object.entries(seed)) {
@@ -55,6 +107,8 @@ async function play(sc: Scenario, n: number) {
 
   const steps: (StepResult & { final?: string })[] = []; // final: the turn's last text, what a new session gets as history
   const sent: Run["sent"] = []; // in the order they were sent
+  const jobRec: Run["jobs"] = { started: [], followUps: [], stopped: [] };
+  const jobs = sc.jobs && fakeJobs(sc.jobs, jobRec);
   const counted = new Set(original);
   const logs: any[] = [];
   let sessionId: string | undefined;
@@ -74,6 +128,7 @@ async function play(sc: Scenario, n: number) {
     const started = Date.now();
     const created: string[] = [];
     const proposed: string[] = [];
+    // A wake step is the server's wake run: no owner message, its own new session, the chat's last exchanges as history.
     const turn = await runTurn({
       bot,
       botDir: dir,
@@ -81,8 +136,9 @@ async function play(sc: Scenario, n: number) {
       sharedDir: memoryDir, // one folder: scenarios test behaviour; test/worker.ts tests the layout
       memoryMode,
       slack,
-      sessionId,
-      history: steps.map((s) => ({ say: s.say, reply: s.final || s.reply })),
+      sessionId: step.wake ? undefined : sessionId,
+      history: steps.map((s, i) => (sc.steps[i].wake ? { say: "Coding jobs", reply: s.final || s.reply, timer: true } : { say: s.say, reply: s.final || s.reply })),
+      ...(jobs ? { extraMcpServers: { jobs: jobsServer(jobs, step.wake ? [] : [steps.length + 1]) } } : {}),
       at: Date.now() + later * 60_000,
       prompt,
       pending: cards.pendingBlock(store),
@@ -118,13 +174,13 @@ async function play(sc: Scenario, n: number) {
       res.memoryCards[i].answer = answer ? JSON.stringify(answer) : "unplanned: discard";
       await cards.answer(store, id, { send: !!answer && answer !== "deny", text: typeof answer === "object" ? answer.edit : undefined }, () => undefined);
     }
-    const sameSession = turn.sessionId === sessionId;
-    sessionId = turn.sessionId;
+    const sameSession = !step.wake && turn.sessionId === sessionId;
+    if (!step.wake) sessionId = turn.sessionId;
     res.ms = Date.now() - started;
     // total_cost_usd is the session's running total: subtract only when the session was resumed.
     res.usd = (turn.result?.total_cost_usd ?? 0) - (sameSession ? total : 0);
     res.final = (turn.result as { result?: string } | undefined)?.result;
-    total = turn.result?.total_cost_usd ?? (sameSession ? total : 0);
+    if (!step.wake) total = turn.result?.total_cost_usd ?? (sameSession ? total : 0);
     for (const c of Object.values(slack.channels))
       for (const m of c.messages)
         if (!counted.has(m)) {
@@ -138,7 +194,7 @@ async function play(sc: Scenario, n: number) {
     logs.push(turn.log);
   }
 
-  const run: Run = { steps, sent };
+  const run: Run = { steps, sent, jobs: jobRec };
 
   // Every link in a reply must come from a tool result or the seeded memory.
   const toolText = logs
