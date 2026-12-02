@@ -642,9 +642,11 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
   first brief said, so the verifier checks the old target; the PR title cuts the goal at 70
   characters, mid-word.
 - Draft or ready PR: ready for now (Cursor and pstack open ready, Cursor's orchestrate opens draft).
-- Coding jobs on Linux: the bundled CLI asks permission for `git commit` inside the sandbox, which the
-  job's `canUseTool` denies, so a job can't commit (testing.md). Fine on macOS; matters when jobs
-  leave the owner's Mac.
+- Coding jobs and the owner's git setup: a job commits with the owner's global git config. Where that
+  signs commits through a helper the sandbox can't reach (the cloud test machine: `commit.gpgsign`
+  with an SSH signing program that calls a local server), the commit fails, the retry asks to leave the
+  sandbox, `canUseTool` denies it, and the job ends `needs_input` (testing.md). Fine on the owner's
+  Mac today; a signing setup there would break every job the same way.
 - Spend cap per run (issue 1, test plan item 25; the SDK's `maxBudgetUsd`): skipped by the owner,
   2026-12-01.
 
