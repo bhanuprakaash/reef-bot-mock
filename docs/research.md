@@ -61,6 +61,19 @@ Durable lessons from the older Reef delegation survey (A2A, Claude Code, Codex, 
 - **Cap everything.** Depth, concurrency, rounds and spend, plus a no-progress counter that forces a stop or replan. Slow reply loops between two sessions can run to thousands of messages. [Cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging)
 - **Show state, not chatter.** A row per worker with its status; the transcript on demand.
 
+### Coding handoff products (read 2026-12-02)
+
+For Group 7. Docs moved: Cursor's `cursor.com/docs` and Grok Bot's `docs.x.ai` redirect to `docs.grok.com`.
+
+- **Cursor's delegation extension** (`cursor-cloud-agents` in `@grok/agent-sdk` 0.7.6, source read): six tools, `launch`, `get`, `dump` (transcript to a file), `reply`, `cancel`, `list`, plus a handoff skill. The host wakes the conversation once when a run stops, with one line (`[cloud agent stopped] <id> is <status>`); the skill says to call `get` before telling anyone what the agent did. Follow-up runs are not watched. [package](https://www.npmjs.com/package/@grok/agent-sdk/v/0.7.6)
+- **Cursor Cloud Agents API:** the caller may pick the agent id, so a retried launch returns `409`, not a second agent. Statuses include `FINISHED`, `ERROR`, `CANCELLED`, `EXPIRED`; "a `FINISHED` run … doesn't mean it's done". [endpoints](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints.md) · [automations](https://docs.grok.com/build/agents-window/cloud-agent/automations.md)
+- **Cursor's orchestrate plugin:** a structured brief (goal, allowed and forbidden paths, acceptance lines, verify recipe, measurements). Workers never ask mid-run. A verifier runs the code, may not edit it, and reports a level from `live-ui-verified` to `verifier-blocked`; blocked never counts as verified. A worker that dies without a report gets one written by the script. [spawning](https://github.com/cursor/plugins/blob/398a438/orchestrate/skills/orchestrate/references/spawning.md) · [handoffs](https://github.com/cursor/plugins/blob/398a438/orchestrate/skills/orchestrate/references/handoffs.md) · [verifier](https://github.com/cursor/plugins/blob/398a438/orchestrate/skills/orchestrate/prompts/verifier.md)
+- **Devin:** five MCP session tools; `interact` folds status, message, stop and read into one. No outbound webhook found; its docs poll. `waiting_for_user` is a state. [Devin MCP](https://docs.devin.ai/work-with-devin/devin-mcp.md) · [session](https://docs.devin.ai/api-reference/v3/sessions/get-organizations-session.md)
+- **Who pushes:** Cursor, Devin and Claude Code on the web let the agent push, from a cloud machine with a narrow token or a proxy; Claude's proxy does not limit the branch. [Cursor GitHub](https://docs.grok.com/build/agents-window/integrations/github.md) · [Claude cloud env](https://code.claude.com/docs/en/cloud-environments.md)
+- **Setup:** every product found starts the agent from explicit config (Cursor passes MCP servers per launch; Managed Agents declares tools on the agent). [endpoints](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints.md) · [sessions](https://platform.claude.com/docs/en/managed-agents/sessions.md)
+- **Codex:** the MCP server was removed; no cloud task API or webhook found. A Codex engine would use the local SDK or `codex exec --json`. [MCP server](https://learn.chatgpt.com/docs/mcp-server.md) · [non-interactive](https://learn.chatgpt.com/docs/non-interactive-mode.md)
+- Not confirmed: whether Grok Bot itself uses Cursor's extension (its docs never show the launch, check or stop steps).
+
 ## What the labs ship
 
 Handing off a task and walking away is commodity. Judging that the work was done is not.
@@ -93,3 +106,4 @@ Handing off a task and walking away is commodity. Judging that the work was done
 - Later OpenClaw security counts (1,184 malicious skills, 30,000+ exposed instances) come from search snippets.
 - Peter Yang's "14 best bots" list is paywalled after two bots; no X Space by Lauren Tan could be found.
 - Whether a Claude Code subagent can ask its parent and wait for an answer mid-run.
+- Coding handoff (2026-12-02): the middle of Cursor's API endpoints page and the `@cursor/sdk` cloud method names were read through a fetch tool's summary; Cursor's OpenAPI file and v1 webhooks were not read; Grok Bot's `llms.txt` was blocked; Devin's `bypass_approval` is undocumented and no Devin webhook was found.
