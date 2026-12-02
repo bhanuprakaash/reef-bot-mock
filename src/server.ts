@@ -186,7 +186,7 @@ async function run(runId: string, rows: Row[]) {
       memoryDir,
       memoryMode,
       slack,
-      gmail,
+      gmail: timer ? gmail : undefined,
       sessionId: prev?.id,
       history,
       prompt,
