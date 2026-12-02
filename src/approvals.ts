@@ -1,15 +1,15 @@
-// Approval cards: one JSON record per send or me.md change the bot proposed, kept on disk until the owner
+// Approval cards: one JSON record per send, me.md change, job start or follow-up the bot proposed, kept on disk until the owner
 // answers, so a run ends at the card and the click (not the run) does it. Records are per bot, not per chat.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { dropSentDraft, locked, matchingDrafts, memoryPath, progressFile, writeMemory } from "./tools.ts";
 
-export type Status = "pending" | "answered" | "sent" | "applied" | "pushed" | "failed" | "discarded" | "stale" | "replaced" | "maybe_sent";
+export type Status = "pending" | "answered" | "sent" | "applied" | "pushed" | "started" | "scheduled" | "failed" | "discarded" | "stale" | "replaced" | "maybe_sent";
 export type Card = {
   id: string; // the tool_use_id
   at: string;
-  kind?: "send" | "memory" | "push"; // none: a send, from before memory cards
+  kind?: "send" | "memory" | "push" | "start" | "schedule_followup"; // none: a send, from before memory cards
   channel?: string; // a send's
   file?: string; // a memory change's: me.md
   old?: string; // the text an edit replaces; none: a new line, appended
@@ -19,7 +19,9 @@ export type Card = {
   branch?: string;
   sha?: string;
   verdict?: string;
-  text: string; // as the bot proposed it: the message, or the new text (a push's: the job's goal)
+  input?: Record<string, unknown>; // a start's or a follow-up's: the tool input as the bot proposed it
+  events?: number[]; // a start's: the owner's events in the run that proposed it, which key the job
+  text: string; // as the bot proposed it: the message, or the new text (a push's or a start's: the job's goal; a follow-up's: its prompt)
   draft?: { id: string; hash: string }; // the progress/ item this text came from, as it was when the card was shown
   status: Status;
   final?: string; // what was posted, when the owner edited it
@@ -31,6 +33,9 @@ export type Store = { dir: string; memoryDir: string; sharedDir: string; owner: 
 export type Post = (card: Card, text: string) => unknown;
 // What the click on a push card runs: why the card can't be pushed any more (nothing then), and the push.
 export type Push = { stale: (card: Card) => string | undefined; run: (card: Card) => Promise<string> };
+// What the click on a start or follow-up card runs: the tool's own action on the stored input, its result an MCP one.
+type Result = { content: { text: string }[]; isError?: boolean };
+export type Act = Record<"start" | "schedule_followup", (card: Card) => Result>;
 type Dir = Pick<Store, "dir">;
 
 const file = (s: Dir, id: string) => path.join(s.dir, `${path.basename(id)}.json`);
@@ -79,7 +84,7 @@ export function create(s: Store, id: string, input: Record<string, unknown>) {
 }
 
 type Answer = { send: boolean; text?: string };
-type Click = (s: Store, card: Card, a: Answer, run: { post: Post; push: Push }) => Card | Promise<Card>;
+type Click = (s: Store, card: Card, a: Answer, run: { post: Post; push: Push; act: Act }) => Card | Promise<Card>;
 
 // Applied here, with no model call, the card read and written under the lock so a second click applies
 // nothing. An edit whose `old` no longer matches once is stale: me.md changed since.
@@ -140,15 +145,35 @@ const clickPush: Click = async (s, card, a, { push }) => {
   }
 };
 
-const clicks: Record<NonNullable<Card["kind"]>, Click> = { send: clickSend, memory: clickMemory, push: clickPush };
+// A job start or a follow-up proposed after a read of Slack or email. Written "answered" before the action (a crash in
+// between is maybe_sent, never run again); an action the tool itself refuses (the time passed, a repo delisted) is "failed".
+const clickAct = (ok: Status): Click => (s, card, a, { act }) => {
+  const done = (status: Status, result?: string) => {
+    const next = { ...card, status, ...(result === undefined ? {} : { result }), told: false };
+    write(s, next);
+    return next;
+  };
+  if (!a.send) return done("discarded");
+  write(s, { ...card, status: "answered" });
+  try {
+    const r = act[card.kind as keyof Act](card);
+    return done(r.isError ? "failed" : ok, r.content[0].text);
+  } catch (err) {
+    return done("failed", err instanceof Error ? err.message : String(err));
+  }
+};
+
+const clicks: Record<NonNullable<Card["kind"]>, Click> = { send: clickSend, memory: clickMemory, push: clickPush, start: clickAct("started"), schedule_followup: clickAct("scheduled") };
 
 // Idempotent: a card that is no longer pending comes back unchanged and does nothing.
-export async function answer(s: Store, id: string, a: Answer, post: Post, push: Push = noPush) {
+export async function answer(s: Store, id: string, a: Answer, post: Post, push: Push = noPush, act: Act = noAct) {
   const card = get(s, id);
   if (!card || card.status !== "pending") return card;
-  return clicks[card.kind ?? "send"](s, card, a, { post, push });
+  return clicks[card.kind ?? "send"](s, card, a, { post, push, act });
 }
 const noPush: Push = { stale: () => "this server can't push", run: async () => "" };
+const refuse = () => ({ content: [{ text: "this server can't do this" }], isError: true });
+const noAct: Act = { start: refuse, schedule_followup: refuse };
 
 // A job that runs again (follow_up) voids its pending push card: what it would push is no longer what was verified.
 export function voidPush(s: Dir, job: string) {
@@ -161,6 +186,13 @@ export function proposePush(s: Dir, id: string, push: { job: string; branch: str
   return card;
 }
 
+// A card for a job start or a follow-up: the tool's input is kept as it was, and nothing runs until the click. Returns why
+// it can't be proposed (the same one is already waiting), or nothing once the card is made.
+export function proposeAct(s: Dir, id: string, kind: "start" | "schedule_followup", input: Record<string, unknown>, events: number[]) {
+  if (list(s).some((c) => c.kind === kind && c.status === "pending" && JSON.stringify(c.input) === JSON.stringify(input))) return "This is already waiting for the owner's answer.";
+  write(s, { id, at: new Date().toISOString(), kind, input, events, text: String(kind === "start" ? input.goal : input.prompt), status: "pending", told: false, surface: "web" });
+}
+
 // A crash between "answered" and "sent": we can't know whether it went out, so it is never re-sent.
 export function recover(s: Store) {
   for (const c of list(s)) if (c.status === "answered") write(s, { ...c, status: "maybe_sent", told: false });
@@ -171,7 +203,7 @@ const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}...` : t
 export function pendingBlock(s: Store) {
   const cards = list(s).filter((c) => c.status === "pending");
   const what = (c: Card) =>
-    c.kind === "memory" ? `change ${c.file}${c.old ? ` ("${clip(c.old, 40)}")` : ""} to` : c.kind === "push" ? `push job ${c.job} (${c.branch}) to the remote, its goal:` : `send to ${c.channel}:`;
+    c.kind === "memory" ? `change ${c.file}${c.old ? ` ("${clip(c.old, 40)}")` : ""} to` : c.kind === "push" ? `push job ${c.job} (${c.branch}) to the remote, its goal:` : c.kind === "start" ? `start a coding job in ${c.input?.repo}, its goal:` : c.kind === "schedule_followup" ? `set the follow-up "${c.input?.name}" for ${c.input?.at}, its prompt:` : `send to ${c.channel}:`;
   return cards.length
     ? "\n<cards>\nWaiting for an answer: don't propose these again.\n" +
         cards.map((c) => `- card waiting for ${s.owner}'s answer since ${c.at.slice(0, 10)}: ${what(c)} "${clip(c.text, 80)}"`).join("\n") +
@@ -179,8 +211,21 @@ export function pendingBlock(s: Store) {
     : "";
 }
 
+const actOutcome = (s: Store, c: Card) => {
+  const what = c.kind === "start" ? `the coding job "${clip(c.text, 60)}"` : `the follow-up "${c.input?.name}"`;
+  return {
+    started: `${s.owner} approved ${what}: ${c.result}`,
+    scheduled: `${s.owner} approved ${what}: ${c.result}`,
+    failed: `${what} didn't go through: ${c.result}`,
+    discarded: `${s.owner} discarded ${what}`,
+    maybe_sent: `${what} may have gone through before a restart; check ${c.kind === "start" ? "jobs" : "list_timers"}`,
+  }[c.status as "started"];
+};
+
 const outcome = (s: Store, c: Card) =>
-  c.kind === "push"
+  c.kind === "start" || c.kind === "schedule_followup"
+    ? actOutcome(s, c)
+    : c.kind === "push"
     ? {
         pushed: `${s.owner} approved the push of job ${c.job}: ${c.result}`,
         failed: `the push of job ${c.job} failed, nothing is on the remote: ${c.result}`,

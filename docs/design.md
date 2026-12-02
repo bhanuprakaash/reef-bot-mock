@@ -132,6 +132,12 @@ session lasts only for a burst of it.
     whichever session it runs in, as `[Update: Bhanu edited and sent your message to #eng: "…"]`
     before the owner's text; the chat history keeps that line. Records, not threads: a bot has
     one chat and one owner.
+  - **Cards for a job start and a follow-up, after a read** (group 7): once a Slack or Gmail tool has
+    returned a result in a run (set by a `PostToolUse` hook; an error result doesn't count), `start` and
+    `schedule_followup` make a card (`start`, `schedule_followup`) and return "not started yet"; the click
+    runs them with the stored input and the run's owner event ids, once, with no model call. A run with no
+    outside read acts directly. Why: an injected "start a coding job" in a message must not reach the owner's
+    machine without a click. Per run, not per session.
   - **Not covered:** fake Slack is reloaded from the fixture on restart, so a send before a restart
     is gone from it and the bot doubts the "sent" update. Real Slack keeps it.
 - **Messages are events; one worker runs them** (2026-12-01, group 3; `src/server.ts`.

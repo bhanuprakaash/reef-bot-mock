@@ -141,25 +141,28 @@
     }
   }
 
-  const outcome = (c) => ({ sent: c.final !== c.text ? "Edited and sent" : "Sent", applied: c.final !== c.text ? "Edited and saved" : "Saved", discarded: "Discarded", stale: c.kind === "push" ? `Stale — ${c.result}` : "Stale — redraft?", maybe_sent: c.kind === "push" ? "May have been pushed — check the remote" : "May have been sent — check Slack", replaced: "Replaced", pushed: c.result, failed: `Push failed — ${c.result}` })[c.status] ?? (c.kind === "push" ? "Pushing…" : "Sending…");
+  const outcome = (c) => ({ sent: c.final !== c.text ? "Edited and sent" : "Sent", applied: c.final !== c.text ? "Edited and saved" : "Saved", discarded: "Discarded", stale: c.kind === "push" ? `Stale — ${c.result}` : "Stale — redraft?", maybe_sent: c.kind === "push" ? "May have been pushed — check the remote" : c.input ? "May have gone through — check the jobs or follow-ups" : "May have been sent — check Slack", replaced: "Replaced", pushed: c.result, started: c.result, scheduled: c.result, failed: `${c.kind === "push" ? "Push failed" : "Not done"} — ${c.result}` })[c.status] ?? (c.kind === "push" ? "Pushing…" : c.input ? "Working…" : "Sending…");
   function approval(e) {
     const card = el("div", "approval"); card.dataset.id = e.id;
     // A me.md change: the new text, and the text it replaces, if any.
-    const memory = !!e.input.file, push = e.tool === "push";
-    const what = el("div", "what", push ? `${botName} finished a coding job: push ` : memory ? `${botName} wants to ${e.input.old ? "change" : "add to"} ` : `${botName} wants to ${e.tool.replace(/_/g, " ")} to `);
-    what.append(el("code", "", push ? e.input.branch : memory ? e.input.file : `${e.input.channel}${e.input.reply_to ? " (thread)" : ""}`));
+    const memory = !!e.input.file, push = e.tool === "push", start = e.tool === "start", follow = e.tool === "schedule_followup", fixed = push || start || follow;
+    const what = el("div", "what", push ? `${botName} finished a coding job: push ` : start ? `${botName} wants to start a coding job in ` : follow ? `${botName} wants to set the follow-up ` : memory ? `${botName} wants to ${e.input.old ? "change" : "add to"} ` : `${botName} wants to ${e.tool.replace(/_/g, " ")} to `);
+    what.append(el("code", "", push ? e.input.branch : start ? e.input.repo : follow ? e.input.name : memory ? e.input.file : `${e.input.channel}${e.input.reply_to ? " (thread)" : ""}`));
     if (push) what.append(el("div", "footer", `Job ${e.input.job} · commit ${e.input.sha.slice(0, 7)} · verifier: ${e.input.verdict}`));
+    if (start) what.append(el("div", "footer", [`It read Slack or email first.`, e.input.check?.length && `Runs: ${e.input.check.join("; ")}`, e.input.done_when?.length && `Done when: ${e.input.done_when.join("; ")}`].filter(Boolean).join(" · ")));
+    if (follow) what.append(el("div", "footer", `At ${e.input.at} · it read Slack or email first`));
     if (memory && e.input.old) what.append(el("div", "footer", `Replaces: ${e.input.old}`));
-    const box = el("textarea"); box.value = e.input.text; box.readOnly = true;
-    const row = el("div", "row"), yes = el("button", "pill yes", push ? "Push" : memory ? "Approve" : "Send"), edit = el("button", "pill edit", "Edit"), no = el("button", "pill no", "Discard");
-    row.append(yes, ...(push ? [] : [edit]), no); card.append(what, box, row);
+    const shown = e.input.text ?? e.input.goal ?? e.input.prompt;
+    const box = el("textarea"); box.value = shown; box.readOnly = true;
+    const row = el("div", "row"), yes = el("button", "pill yes", push ? "Push" : start ? "Start" : follow ? "Set" : memory ? "Approve" : "Send"), edit = el("button", "pill edit", "Edit"), no = el("button", "pill no", "Discard");
+    row.append(yes, ...(fixed ? [] : [edit]), no); card.append(what, box, row);
     const answer = async (action) => {
       row.querySelectorAll("button").forEach((b) => (b.disabled = true));
       const res = await fetch("/approve", { method: "POST", body: JSON.stringify({ id: e.id, action, text: box.value }) });
       row.replaceWith(el("div", "footer", res.ok ? outcome(await res.json()) : "Card not found"));
       box.readOnly = true;
     };
-    yes.onclick = () => answer(box.value === e.input.text ? "send" : "edit");
+    yes.onclick = () => answer(box.value === shown ? "send" : "edit");
     edit.onclick = () => { box.readOnly = false; box.focus(); edit.hidden = true; };
     no.onclick = () => answer("discard");
     return card;
@@ -171,7 +174,7 @@
   const footer = (m, at) => el("div", "footer", `${m.label ? `${m.label} · ` : ""}${clock(at)} · Worked ${(m.ms / 1000).toFixed(1)}s · $${m.usd.toFixed(4)} · ${m.turns} turns`);
   const failure = (error) => put(el("div", "error", error === "stopped" ? "Stopped." : `Something went wrong: ${error}`));
   const card = (c) =>
-    put(approval({ id: c.id, tool: c.kind === "memory" ? "edit_memory" : c.kind === "push" ? "push" : "send_message", input: c.kind === "memory" ? { file: c.file, old: c.old, text: c.text } : c.kind === "push" ? c : { channel: c.channel, reply_to: c.reply_to, text: c.text } }));
+    put(approval({ id: c.id, tool: c.kind === "memory" ? "edit_memory" : c.kind === "push" ? "push" : c.kind === "start" || c.kind === "schedule_followup" ? c.kind : "send_message", input: c.kind === "memory" ? { file: c.file, old: c.old, text: c.text } : c.kind === "push" ? c : c.input ? c.input : { channel: c.channel, reply_to: c.reply_to, text: c.text } }));
 
   function working(on, id = null) {
     clearInterval(tick); status?.remove(); status = label = null; reply = null; bubbles = []; runId = id;

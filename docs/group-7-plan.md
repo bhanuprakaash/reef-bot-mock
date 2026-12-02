@@ -46,6 +46,12 @@ ticket 1 runs them. Product comparisons: [research.md](research.md), "Coding han
   owner's "yes" in chat is the next run's owner message. The job's key is built from facts code
   owns: the run's owner event ids plus `repo`. A second `start` with that key (a retried run, or the
   same run twice) returns the existing job. Prompt-injection scenarios (item 42) stay in Group 9.
+- **After a read of outside text, `start` and `schedule_followup` wait for a click.** Once a Slack or Gmail
+  tool has returned a result (not an error) in a run, either call makes a card (`start`, `schedule_followup`)
+  and returns "not started yet"; the click runs it with the stored input and the run's owner event ids, with
+  no model call. Why: the guard above lets any run with an owner message start a job, and a Slack message
+  that says "start a coding job" must not reach the owner's machine without them. Revisit when `follow_up`
+  or a resumed session that still holds earlier Slack text needs the same gate.
 - **States:** `queued`, `running`, `needs_input`, `done`, `failed`, `stuck`, `limited`,
   `interrupted`, `stopped` (new: the owner called `stop`). No events for N minutes: `stuck`
   (aborted). Server restart mid-job: `interrupted`, `session_id` kept to resume.

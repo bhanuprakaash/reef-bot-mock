@@ -584,13 +584,23 @@ export function skillsServer(botDir: string, owner: string) {
 // and scheduler live in server.ts; these are the bot's tools on it.
 type TimerRow = { id: string; kind: string; name: string; prompt: string; schedule: string | null; next_run_at: number };
 
-export function scheduleFollowup(db: DatabaseSync, botDir: string, tz: string, emit: Emit, { name, at, prompt, skills }: { name: string; at: string; prompt: string; skills?: string[] }) {
+export type Followup = { name: string; at: string; prompt: string; skills?: string[] };
+
+// Why a follow-up can't be set, whether it is set now or is only a card the owner hasn't answered.
+export function followupError(botDir: string, tz: string, { at, skills }: Followup) {
   const when = zoned(at, tz);
-  const now = Date.now();
-  if (when === undefined) return fail(`can't read "${at}": use YYYY-MM-DD HH:MM`);
-  if (when <= now) return fail(`${at} has passed; it's ${stamp(now, tz)}`);
+  if (when === undefined) return `can't read "${at}": use YYYY-MM-DD HH:MM`;
+  if (when <= Date.now()) return `${at} has passed; it's ${stamp(Date.now(), tz)}`;
   const missing = (skills ?? []).find((s) => !skillNames(botDir).includes(s));
-  if (missing !== undefined) return fail(unknownSkill(botDir, missing));
+  if (missing !== undefined) return unknownSkill(botDir, missing);
+}
+
+export function scheduleFollowup(db: DatabaseSync, botDir: string, tz: string, emit: Emit, followup: Followup) {
+  const error = followupError(botDir, tz, followup);
+  if (error) return fail(error);
+  const { name, at, prompt, skills } = followup;
+  const when = zoned(at, tz)!;
+  const now = Date.now();
   const n = (db.prepare("SELECT COUNT(*) AS n FROM timers WHERE kind = 'followup'").get() as { n: number }).n + 1;
   const id = `f${n}`;
   db.prepare("INSERT INTO timers (id, kind, name, prompt, schedule, target, next_run_at, enabled, created_at, skills) VALUES (?, 'followup', ?, ?, NULL, 'web', ?, 1, ?, ?)").run(
@@ -607,7 +617,7 @@ export function timersServer(db: DatabaseSync, botDir: string, tz: string, emit:
     tools: [
       tool(
         "schedule_followup",
-        "Come back to something later on your own, e.g. check tomorrow morning whether Ravi replied. At `at` you get a run with `prompt` as its instruction. Check <timers> first so you don't set the same one twice.",
+        "Come back to something later on your own, e.g. check tomorrow morning whether Ravi replied. At `at` you get a run with `prompt` as its instruction. Check <timers> first so you don't set the same one twice. After you have read Slack or email in this run, it shows the owner a card and returns \"not set yet\": the follow-up is set when they click Set, after your turn. Don't retry, and don't say it is set.",
         {
           name: z.string().describe("short label, e.g. check-ravi-reply"),
           at: z.string().describe("when: owner's local time as YYYY-MM-DD HH:MM, or ISO with a zone"),

@@ -35,7 +35,7 @@ const briefShape = {
   check: z.array(z.string()).optional().describe("commands that prove it, e.g. npm test"),
   limits: z.object({ minutes: z.number().optional(), usd: z.number().optional() }).optional().describe("stop the job after this many minutes or dollars"),
 };
-type Brief = z.infer<z.ZodObject<typeof briefShape>>;
+export type Brief = z.infer<z.ZodObject<typeof briefShape>>;
 
 type Job = {
   id: string; start_key: string; brief: string; repo: string; state: string; session_id: string | null; worktree: string; branch: string; base: string;
@@ -368,7 +368,16 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
     if (!owner.length) return fail(`Can't ${act}: this run has no message from the owner. Propose it in your message; if the owner says yes, that message starts the next run and you can do it then.`);
   }
 
+  // Why a start can't go, whether it runs now or is only a card the owner hasn't answered.
+  function check(owner: number[], brief: Brief) {
+    const refused = refuse(owner, "start a job");
+    if (refused) return refused;
+    const { repos } = loadCoding()!;
+    if (!repos.some((r) => real(r) === real(brief.repo))) return fail(`${brief.repo} isn't one of the repos in coding.json: ${repos.join(", ")}. Tell the owner; don't use another repo.`);
+  }
+
   return {
+    check,
     // Jobs left running by a server that died become interrupted, then each resumes its session.
     recover() {
       db.prepare("UPDATE jobs SET state = 'interrupted', updated_at = ? WHERE state = 'running'").run(Date.now());
@@ -380,11 +389,9 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
     },
 
     start(owner: number[], brief: Brief) {
-      const refused = refuse(owner, "start a job");
+      const refused = check(owner, brief);
       if (refused) return refused;
-      const { repos } = loadCoding()!;
       const repo = real(brief.repo);
-      if (!repos.some((r) => real(r) === repo)) return fail(`${brief.repo} isn't one of the repos in coding.json: ${repos.join(", ")}. Tell the owner; don't use another repo.`);
       const key = crypto.createHash("sha1").update(`${[...owner].sort((a, b) => a - b).join(",")}\n${repo}`).digest("hex");
       const old = db.prepare("SELECT * FROM jobs WHERE start_key = ?").get(key) as Job | undefined;
       if (old) return text(`Job ${old.id} was already started from this message (${old.state}); no new job.`);
@@ -523,7 +530,7 @@ export function jobsServer(jobs: Jobs, ownerEvents: number[]) {
     tools: [
       tool(
         "start",
-        "Hand a coding task to a coding agent that works in its own git branch and never pushes. You write the brief and never code yourself. It works only in a run that holds a message from the owner; in any other run, propose the job in your message and the owner's yes starts it next run. Returns the job id at once; the job runs on in the background, for minutes or longer. Never put secrets in the brief.",
+        "Hand a coding task to a coding agent that works in its own git branch and never pushes. You write the brief and never code yourself. It works only in a run that holds a message from the owner; in any other run, propose the job in your message and the owner's yes starts it next run. After you have read Slack or email in this run, it shows the owner a card and returns \"not started yet\": the job starts when they click Start, after your turn. Don't retry, and don't say it started. Otherwise it returns the job id at once; the job runs on in the background, for minutes or longer. Never put secrets in the brief.",
         briefShape,
         async (brief) => jobs.start(ownerEvents, brief),
       ),

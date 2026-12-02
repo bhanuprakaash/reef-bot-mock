@@ -5,8 +5,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { interval, loadBot, localDate, nextSlot, runTurn, stamp, type Emit } from "./bot.ts";
 import * as cards from "./approvals.ts";
-import { jobsServer, openJobs } from "./jobs.ts";
-import { ensureMemory, loadGmail, loadSlack, meDuplicates, notifyServer, postMessage, saveTidyHashes, skillFile, skillLead, skillNames, skillsBlock, tidyChanged, tidyCode, timersBlock, timersServer, unknownSkill, type Staged } from "./tools.ts";
+import { jobsServer, openJobs, type Brief } from "./jobs.ts";
+import { ensureMemory, followupError, loadGmail, loadSlack, meDuplicates, notifyServer, postMessage, saveTidyHashes, scheduleFollowup, skillFile, skillLead, skillNames, skillsBlock, tidyChanged, tidyCode, timersBlock, timersServer, unknownSkill, type Followup, type Staged } from "./tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
 const botDir = process.env.BOT_DIR ?? path.join(root, "bots", process.env.BOT ?? "catchup");
@@ -232,7 +232,12 @@ async function run(runId: string, rows: Row[]) {
       cacheTtl: apart ? "5m" : "1h",
       extraMcpServers: { timers: timersServer(db, botDir, bot.timezone, emit), jobs: jobsServer(jobs, apart ? [] : rows.map((r) => r.id)), ...(timer ? { owner: notifyServer(bot.owner, staged, open.map((r) => r.stable_id)) } : {}) },
       approve: (id, tool, input) => {
-        cards.create(store, id, input);
+        if (tool === "send_message") cards.create(store, id, input);
+        else {
+          const events = apart ? [] : rows.map((r) => r.id);
+          const refused = (tool === "start" ? jobs.check(events, input as Brief)?.content[0].text : followupError(botDir, bot.timezone, input as Followup)) ?? cards.proposeAct(store, id, tool as "start", input, events);
+          if (refused) return refused;
+        }
         emit({ type: "approval", id, tool, input });
       },
       propose: (id, change) => {
@@ -578,6 +583,7 @@ http
         card = await cards.answer(store, id, { send: action !== "discard", text: action === "edit" ? text : undefined }, (c, body) =>
           postMessage(slack!, bot.owner, c.channel!, body, c.reply_to),
           jobs.push,
+          { start: (c) => jobs.start(c.events!, c.input as Brief), schedule_followup: (c) => scheduleFollowup(db, botDir, bot.timezone, broadcast, c.input as Followup) },
         );
       } catch (err) {
         return json(res, { error: err instanceof Error ? err.message : String(err) }, 503); // memory busy: try again
