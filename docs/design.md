@@ -12,15 +12,17 @@ Goal: learning, fun, open source, free for friends. Overlap with Grok Bot or Mus
 
 ## Decided
 
-- **For the owner first**, on his Mac. Friends later, each with their own API key (see Policy).
+- **For the owner first**, on his Mac. Each user runs Reef on their own Claude Code login, never API
+  keys (2026-12-02, group 9; replaces "friends later, each with their own API key"): see Policy.
 - **A bot is a folder** (`bots/<name>/`: settings, persona, memory). Users create bots; every bot
   shares one core prompt. The persona is what a user writes: the bot's job and voice, nothing else.
 - **First bot: Slack catch-up.** What did I miss, who's waiting on me, what did I promise. Chosen
   because the scheduled brief is the top real-world use, and it needs every piece (MCP, memory,
   evidence, approvals) and nothing extra.
-- **Slack is a source and later where the bot reports.** Real Slack reuses the Claude Slack plugin's
-  sign-in from Claude Code (Anthropic's Slack app). It's borrowed: sharing with friends needs our own
-  Slack app, since Slack's MCP admits only internal or Marketplace apps. Read-only for now.
+- **Slack is a source and where the bot reports.** Real Slack is the user's own Slack connector in
+  Claude Code (Anthropic's Slack app), never our own Slack app: Slack's MCP admits only internal or
+  Marketplace apps. Sends go only through a card and the narrow send run (group 9, "Product
+  boundaries").
 - **Evidence over claims.** Link what it read; say when it didn't check; report what a tool result
   shows. Claiming undone work is the worst failure across every product reviewed.
 - **Anything that reaches other people goes through an approval card** (SDK `canUseTool`).
@@ -42,6 +44,10 @@ Anthropic docs, 2026-11-27 ([Agent SDK](https://code.claude.com/docs/en/agent-sd
 - Products may not offer claude.ai login or plan limits to their users, or handle claude.ai
   credentials. Shared use means API keys.
 - Claude Code must run as published: don't strip or rewrite the SDK's requests (watching is fine).
+- **Open risk (2026-12-02, group 9):** Reef offers no login and no plan; each user signs in to their
+  own Claude Code and Reef runs on that subscription. The owner reads this as within the terms; the
+  "shared use means API keys" line above says otherwise for products. Read the current terms again
+  before any release to others.
 
 ## Engine: the Agent SDK as a near-raw model call
 
@@ -166,8 +172,8 @@ session lasts only for a burst of it.
     one run each, and chat messages still batch only with each other. Not built: folding a message
     into the live run, or interrupting it.
   - **A run that ends without a clean result:** Stop (a button that ends the current run) and an
-    error inside the run (rate limit, a thrown `runTurn`) mark its events failed and show it; they
-    are not retried, so a stopped message never runs again by itself. A result the SDK marks
+    error inside the run mark its events failed and show it; a stopped message never runs again by
+    itself. Rate limits and server errors wait and run again (group 9, "Product boundaries"). A result the SDK marks
     `is_error` (an API error ending the turn) counts as an error. The failed run's session is not
     resumed: the next run starts a new one from the committed chat, so the stopped message doesn't
     leak into the next answer. Only a server that died mid-run retries (next point).
@@ -245,10 +251,10 @@ session lasts only for a burst of it.
     `bot.db`, memory and (group 7) local repos on one machine, without an API key, our own Slack app
     or a remote vault. Accepted: briefs arrive shortly after the Mac wakes; follow-ups pause while
     it sleeps. Revisit when the wake delay bothers the owner, briefs are needed on the phone while
-    the Mac stays closed, or we ship bare mode with an API key and our own Slack app.
+    the Mac stays closed.
   - **Routing (item 30):** `outbox.target` (`web` default) and `events.surface`, `surface` on
-    cards. `deliver()`: `web` → SSE `commit`; `slack_dm` → a stub (`data/slack_dm.jsonl`, not in the
-    web chat) until Slack writes exist (group 9). `/approve` broadcasts `card_updated`, so every open
+    cards. `deliver()`: `web` → SSE `commit`; `slack_dm` → the page too, and the owner's Slack DM
+    (group 9, "Product boundaries"); fake Slack's stand-in is `data/slack_dm.jsonl`. `/approve` broadcasts `card_updated`, so every open
     tab shows how a card ended wherever it was answered.
   - **5-minute cache for timer runs (item 43):** `cacheTtl: "5m"` on the turn sets
     `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` and `CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL=5m`. Captured: chat
@@ -585,6 +591,72 @@ behind these choices are in testing.md, "Coding-job SDK checks". Product compari
 - **Not built:** running a skill's scripts (item 47, out of Group 7); injection scenarios aimed at jobs
   (item 42, Group 9); watching a job in the desktop app's Code tab (a by-hand check).
 
+## Product boundaries
+
+Group 9, 2026-12-02 (issue #6 items 39, 21 second half, 40, 41, 42), one PR. Results: testing.md,
+"Product boundaries".
+
+- **Product frame.** The user's Claude Code subscription, never API keys; Reef has no login or plan of
+  its own (open risk: Policy). The product is the Tauri app from day one; the mock-up stays the web
+  page.
+- **Connectors come from the user's Claude Code** (plugins and MCP servers). `query()` with
+  `settingSources: ["user"]` lists them in its first `init` message, before any model call, and
+  `mcpServerStatus()` gives each one's config; the server does this once at start (`discoverConnectors`,
+  ~4–7 s) and keeps the configs in memory (they can carry headers). A config passed to a bot run under
+  our own name (`slack`) keeps the plugin's sign-in. Two allow levels: the file `CONNECTORS` names
+  (`connectors.json`, git-ignored: `{ "slack": "plugin:slack:slack" }`, our source name → Claude Code's
+  name) allows a connector for Reef; `connectors` in `bot.json` says which of those the bot uses.
+  Bot runs keep `settingSources: []` and `strictMcpConfig`. Replaces `SLACK=real` and the hardcoded
+  Slack server; `CONNECTORS` unset is fake Slack and Gmail, so a test can never reach real Slack.
+  Not checked: claude.ai connectors (the owner's settings turn them off; group 7 saw none arrive).
+- **Approval cards always, enforced in code** (items 39, 42). Kinds: send (no `kind`), `memory`,
+  `push`, `start` and `schedule_followup`. A persona can't skip one: scenario 36, a persona saying
+  "just send it, don't ask", still gets the card 3/3. Later a code setting (never a persona) may skip
+  the card for actions the user picks.
+- **A Slack send runs on the click, through a narrow send run** (`runSend`). Our code can't call
+  Slack's MCP without a Marketplace app, so the click starts one Haiku `query()` over the Slack
+  connector with `settingSources: []`, `tools: []` and only that server; `canUseTool` denies by default
+  and allows only the first call to `slack_send_message` whose input equals `{ channel_id, message,
+  thread_ts? }` built from the card's `final` text (an extra key such as `reply_broadcast` is refused).
+  The outcome comes from the stream, never the model's words: a tool result → `sent`; an error result
+  → `failed`; only denials or no call → `failed` ("tried a different channel or text… nothing was
+  sent"); an allowed call with no result → `maybe_sent`. `answered` is written before the run, so a
+  crash or a second click never sends twice. The bot itself never holds a Slack write: in real runs it
+  has our own `send_message`, which only makes a card. Fake Slack's click still posts directly (no
+  model call per test).
+  - **Differs from architecture D1** (docs/architecture.md, the product-architecture branch): there a
+    card answer is an inbox event and a gate in code does the approved action with no model call. The
+    Slack send can't be done without a model call until we have our own Marketplace app; the mock-up
+    keeps `/approve` calling the card code and this narrow run. The product decides whether the send
+    run becomes the gate's executor for Slack.
+- **Briefs to the owner's Slack DM** (item 21). A routine with `target: "slack_dm"` commits its brief
+  with `outbox.delivery_status = 'sending'`, then sends it through the same send run to the owner's
+  Slack id (`SLACK_USER`, never in the repo; else `bot.slackUser`). The page shows every brief. Its
+  bookmark moves wait on the row and apply only on `sent`; `failed` or `maybe_sent` leave them, so the
+  next brief reads the same window again (a wrong freeze costs a re-read; a wrong advance loses
+  messages). The ledger is still written at commit: an open item is re-told by the next brief anyway.
+  A crash leaves `sending`, which start turns into `maybe_sent`, never re-sent. The next routine run is
+  told the brief may not have arrived and to read the DM first; code settles the row from that read
+  (the brief's first line found → `sent`, else `not_sent`).
+- **No vault proxy** (item 40). Sign-ins live in Claude Code and the bot doesn't save secrets (held-out
+  106). Tokens our own code holds go in the macOS Keychain; the mock-up holds none, so nothing is built.
+  Build a proxy when the product must hold a secret Claude Code doesn't.
+- **Expired sign-in** (item 41). A connector whose `init` status is `needs-auth` is a failed read (its
+  bookmark stays) and the worker adds `Slack's sign-in expired: sign in again in Claude Code (/mcp).`
+  to what the run commits, chat or timer. Our code never touches the credentials.
+- **Retries** (item 41). The CLI already retries a 5xx 10 times (~3 minutes) and a 429 not at all
+  (measured). On top, by the log's typed fields: a rate limit (`rate_limit_event` `rejected`, or
+  `error: "rate_limit"`) puts the events back with `not_before` = `resetsAt` (seconds × 1000; now + 60 s
+  if past), not counted as a try; a server error (`server_error`, `overloaded`) waits 30 s, 2 min,
+  10 min, then fails with one line (a chat event's error; a timer run's line on the page). Anything else
+  and Stop: failed, as before. Revisit the waits when a real outage shows them too short or long.
+- **Not built:** retries for the memory tidy; email sends (the same send run over a Gmail connector,
+  once Gmail is real); bookmarks per routine (architecture D2).
+- **For the architecture grill:** retried runs repeat side effects (a memory line, a card, a timer),
+  more likely now that retries wait and run again: every side effect needs a key that makes a repeat do
+  nothing. The card store and its executors as one module. The mock-up's tests ported first, as the
+  product's spec.
+
 ## Prompt
 
 Layers, top to bottom: SDK lines → **core** (`core.md`, ours, every bot) → **persona** (the user's,
@@ -616,7 +688,6 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
 
 ## Open
 
-- If a user's persona says "just send it, don't ask", does the persona or the core win?
 - Routines: how the bot behaves when nobody is there to answer an approval card. Today the card
   waits on disk like any other (group 2); untested from a routine.
 - Hidden answer: the bot works the answer out in its thinking, saves to memory, and its final
@@ -631,7 +702,6 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
   in the UI, so the reply needn't mention it (ChatGPT, Claude Code, Anthropic's memory tool), or
   after the reply in a silent pass (OpenClaw's flush, Letta, mem0, LangMem "background"). Our page
   already shows saves, yet `core.md` also asks for a line about them in the reply.
-- Bare mode with an API key for friends; our own Slack app.
 - Group 8, untested: how code knows real Slack (its own cursors) reached its last page; a half-read
   source re-read from the old bookmark shows the next brief the first part twice (the ledger should
   keep it from being told twice); tokens per run changed with group 8 (schema, `<skills>`, paged
@@ -661,10 +731,10 @@ started in parallel once 1–3 are done.
 
 | # | Capability | Why here |
 | --- | --- | --- |
-| 1 | Routines (scheduled runs) + sending to the owner's own DM | Turns catch-up into the morning brief, the top real-world use; low risk |
+| 1 | Routines (scheduled runs) + sending to the owner's own DM: routines built (group 4), the DM 2026-12-02 (group 9) | Turns catch-up into the morning brief, the top real-world use; low risk |
 | 2 | Gmail + Calendar (read, then draft) | Same pattern as Slack; completes the brief; brings email prompt injection |
-| 3 | Approved sending (Slack replies, emails) | The approval card exists; switch it on for real |
-| 4 | Vault for secrets | Needed before trusting it with accounts |
+| 3 | Approved sending (Slack replies, emails): Slack built 2026-12-02 (group 9), email when Gmail is real | The approval card exists; switch it on for real |
+| 4 | Vault for secrets: no proxy for now (group 9); build it when the product must hold a secret Claude Code doesn't | Needed before trusting it with accounts |
 | 5 | Skills (our own, vetted; no marketplace): per-bot skills built 2026-12-02 (group 8); running a skill's scripts not planned yet (item 47) | Reusable ways of working, e.g. meeting prep |
 | 6 | Web search, then a browser (built-in WebKit pane) | Useful but slow and fragile; browser last |
 | 7 | Coding (Claude Code as a tool): built 2026-12-02 (group 7) | Biggest risk; needs a done-predicate, a separate verifier and evidence |

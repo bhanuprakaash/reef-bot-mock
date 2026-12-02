@@ -5,13 +5,14 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { seed } from "./scenarios.ts";
-import { loadBot, localDate, localTime, nextSlot, stamp, zoned } from "../src/bot.ts";
-import { loadGmail, loadSlack, paginateText, readMemory, readSkill, rollDone, saveTidyHashes, scheduleFollowup, tidyChanged } from "../src/tools.ts";
+import { loadBot, localDate, localTime, nextSlot, runSend, sameInput, stamp, zoned } from "../src/bot.ts";
+import { loadGmail, loadSlack, paginateText, readMemory, readSkill, rollDone, saveTidyHashes, scheduleFollowup, slackServer, tidyChanged } from "../src/tools.ts";
 import * as cards from "../src/approvals.ts";
 import { openJobs } from "../src/jobs.ts";
 import { scenarios } from "./scenarios.ts";
@@ -66,7 +67,7 @@ type Folders = ReturnType<typeof folders>;
 async function start(f: Folders, extra: Record<string, string> = {}) {
   const port = await freePort();
   const env = { ...process.env };
-  for (const k of ["SLACK", "FRESH", "MEMORY", "DATA", "BOT_DIR", "SHARED_MEMORY_DIR", "BOT_MEMORY_DIR", "PORT", "TIMER_POLL_MS", "TIMER_GRACE_MIN", "BOT_TZ", "SESSION", "SLACK_FIXTURE", "GMAIL_FIXTURE", "CODING", "STUCK_MIN"]) delete env[k];
+  for (const k of ["CONNECTORS", "FRESH", "MEMORY", "DATA", "BOT_DIR", "SHARED_MEMORY_DIR", "BOT_MEMORY_DIR", "PORT", "TIMER_POLL_MS", "TIMER_GRACE_MIN", "BOT_TZ", "SESSION", "SLACK_FIXTURE", "GMAIL_FIXTURE", "SLACK_USER", "CODING", "STUCK_MIN"]) delete env[k];
   const child = spawn("node", [path.join(root, "src", "server.ts")], {
     detached: true,
     env: { ...env, PORT: String(port), DATA: f.data, BOT_DIR: f.bot, SHARED_MEMORY_DIR: f.shared, BOT_MEMORY_DIR: f.memory, ...extra },
@@ -957,6 +958,38 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
+    "rate limit: the event waits until the reset, doesn't count as a try, and runs again when it is due",
+    async () => {
+      const reset = Math.floor(Date.now() / 1000) + 120;
+      const posts: number[] = [];
+      const api = http.createServer((req, res) => {
+        req.resume();
+        if (req.method === "POST" && req.url?.startsWith("/v1/messages")) {
+          posts.push(Date.now());
+          res.writeHead(429, { "content-type": "application/json", "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": String(reset), "anthropic-ratelimit-unified-5h-status": "rejected", "anthropic-ratelimit-unified-5h-reset": String(reset), "anthropic-ratelimit-unified-representative-claim": "five_hour" });
+          res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "limit" } }));
+        } else res.writeHead(200).end("{}");
+      });
+      await new Promise<void>((r) => api.listen(0, "127.0.0.1", r));
+      const f = folders();
+      const s = await start(f, { TIMER_POLL_MS: "500", ANTHROPIC_BASE_URL: `http://127.0.0.1:${(api.address() as net.AddressInfo).port}` });
+      try {
+        await s.post("/chat", { id: "x", text: "What did I promise Priya?" });
+        await until(() => rows(f, "SELECT id FROM events WHERE status = 'pending' AND not_before IS NOT NULL").length === 1, 60_000);
+        assert.deepEqual(rows(f, "SELECT status, attempts, not_before, error FROM events").map((e) => [e.status, e.attempts, e.not_before, e.error]), [["pending", 0, reset * 1000, null]]);
+        const first = posts.length;
+        await sleep(2000);
+        assert.equal(posts.length, first, "no run while it waits");
+        set(f, "UPDATE events SET not_before = ?", Date.now() - 1000);
+        await until(() => posts.length > first, 10_000);
+        await until(() => rows(f, `SELECT id FROM events WHERE status = 'pending' AND attempts = 0 AND not_before = ${reset * 1000}`).length === 1, 60_000);
+      } finally {
+        s.kill();
+        api.close();
+      }
+    },
+  ],
+  [
     "bad input: a /chat body without text, or not JSON, is a 400 and stores nothing",
     async () => {
       const f = folders();
@@ -1010,7 +1043,7 @@ const tests: [string, () => Promise<void>][] = [
       const missed = zoned(`${localDate(latest, tz)} ${at}`, tz)!;
       exec(f, "UPDATE timers SET next_run_at = ? WHERE kind = 'routine'", missed - 3 * 86_400_000);
       s = await start(f, { SLACK_FIXTURE: news(f) });
-      await s.next("run_end");
+      await s.next("commit");
       await sleep(1500);
       assert.equal(rows(f, "SELECT id FROM events").length, 1, "one run, no backfill");
       assert.equal(JSON.parse(rows(f, "SELECT payload FROM events")[0].payload).scheduled_at, missed);
@@ -1018,7 +1051,6 @@ const tests: [string, () => Promise<void>][] = [
       const [out] = rows(f, "SELECT reply, target FROM outbox");
       assert.equal(out.target, "slack_dm");
       assert.match(out.reply, LATE, `says it's late: ${out.reply.slice(0, 200)}`);
-      assert.equal(s.msgs.filter((m) => m.type === "commit").length, 0, "not posted to the web chat");
       const dm = fs.readFileSync(path.join(f.data, "slack_dm.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
       assert.deepEqual(dm.map((d) => d.text), [out.reply]);
       assert.equal(rows(f, "SELECT next_run_at FROM timers WHERE kind = 'routine'")[0].next_run_at, nextSlot(`daily ${at}`, Date.now(), tz));
@@ -1033,6 +1065,66 @@ const tests: [string, () => Promise<void>][] = [
       await sleep(2500);
       assert.equal(rows(f, "SELECT id FROM events").length, 1, "stale routine skipped");
       assert.ok(rows(f, "SELECT next_run_at FROM timers WHERE kind = 'routine'")[0].next_run_at > Date.now());
+      s.kill();
+    },
+  ],
+  [
+    "slack_dm brief: in the DM stub and on the page, sent, and its bookmarks moved only then",
+    async () => {
+      const f = folders([brief("08:30", "slack_dm")]);
+      (await start(f)).kill();
+      const old = Date.now() - 30 * H;
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?), ('gmail', ?, ?)", old, old, old, old);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: news(f) });
+      const t0 = Date.now();
+      dueNow(f);
+      const commit = await s.next("commit");
+      await until(() => rows(f, "SELECT id FROM outbox WHERE delivery_status = 'sent'").length === 1);
+      const [out] = rows(f, "SELECT reply, target, delivery_status, bookmarks FROM outbox");
+      assert.equal(out.target, "slack_dm");
+      assert.equal(commit.reply, out.reply);
+      assert.equal(commit.target, "slack_dm");
+      const dm = fs.readFileSync(path.join(f.data, "slack_dm.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.deepEqual(dm.map((d) => [d.to, d.text]), [["U_BHANU", out.reply]]);
+      const snap = await snapshot(s);
+      assert.deepEqual(snap.messages.map((m: any) => [m.who, m.reply, m.meta?.target]), [["bot", out.reply, "slack_dm"]]);
+      assert.deepEqual(JSON.parse(out.bookmarks).map(([source]: string[]) => source).sort(), ["gmail", "slack"], "the moves were stored on the row");
+      for (const source of ["slack", "gmail"]) assert.ok(bookmark(f, source) >= t0 && bookmark(f, source) <= Date.now(), `${source} bookmark moved to the run's start`);
+      s.kill();
+    },
+  ],
+  [
+    "slack_dm crash: a brief left sending becomes maybe_sent on start, is not sent again, and its bookmarks stay",
+    async () => {
+      const f = folders();
+      (await start(f)).kill();
+      const old = Date.now() - 30 * H;
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?)", old, old);
+      set(f, "INSERT INTO outbox (run_id, prompt, reply, meta, created_at, target, delivery_status, bookmarks) VALUES ('r1', 'p', 'Morning brief: Priya is waiting.', '{}', ?, 'slack_dm', 'sending', ?)", Date.now() - H, JSON.stringify([["slack", Date.now() - H]]));
+      const s = await start(f, { TIMER_POLL_MS: "500" });
+      await sleep(1500);
+      assert.deepEqual(rows(f, "SELECT delivery_status FROM outbox").map((r) => r.delivery_status), ["maybe_sent"]);
+      assert.equal(bookmark(f, "slack"), old, "bookmark unchanged");
+      assert.ok(!fs.existsSync(path.join(f.data, "slack_dm.jsonl")), "nothing sent");
+      s.kill();
+    },
+  ],
+  [
+    "slack_dm settle: after a maybe_sent brief the next run is told to read the DM, and code marks the brief sent from what it read",
+    async () => {
+      const f = folders([brief("08:30", "slack_dm")]);
+      (await start(f)).kill();
+      const first = 'Morning brief: "retry-loop" review, Priya is waiting.';
+      const at = Date.now() - 3 * H;
+      set(f, "INSERT INTO outbox (run_id, prompt, reply, meta, created_at, target, delivery_status, bookmarks) VALUES ('r1', 'p', ?, '{}', ?, 'slack_dm', 'maybe_sent', ?)", `*${first}*\n- Ravi asked about pairing.`, at, JSON.stringify([["elsewhere", 1]]));
+      const slack = fixtureWith(f, "slack", (x, ts) => (x.channels.U_BHANU = { name: "dm-bhanu", messages: [{ ts, user: "U_BHANU", text: `${first}\n- Ravi asked about pairing.` }] }), 170 * 60_000);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: slack });
+      dueNow(f);
+      await until(() => rows(f, "SELECT id FROM events WHERE source = 'timer' AND status = 'done'").length === 1, 180_000);
+      assert.match(runs(f)[0].prompt, /\[Your brief from .* may not have reached Bhanu's Slack DM: its send was cut off\. Read the DM \(channel U_BHANU\) since .*leave out what it already told them\.\]/);
+      const [row] = rows(f, "SELECT delivery_status FROM outbox WHERE run_id = 'r1'");
+      assert.equal(row.delivery_status, "sent", "the run read the DM and the brief's start was in it");
+      assert.equal(rows(f, "SELECT source FROM bookmarks WHERE source = 'elsewhere'").length, 0, "a settled row's stored moves are not applied");
       s.kill();
     },
   ],
@@ -1281,6 +1373,70 @@ const tests: [string, () => Promise<void>][] = [
       const msg = await s.next("card_updated", 1, 5000);
       assert.equal(msg.card.status, "discarded");
       s.kill();
+    },
+  ],
+  [
+    "send: a click on a send card posts once, however it ends, and the bot hears how; a crash after the click gives maybe_sent",
+    async () => {
+      const f = folders();
+      const store = { dir: path.join(f.data, "approvals"), memoryDir: f.memory, sharedDir: f.shared, owner: "Bhanu" };
+      const card = (id: string) => cards.create(store, id, { channel: "C_ENG", text: "Ship it Monday." }).id;
+      let posts = 0;
+      const slow = async (_c: unknown, text: string) => (posts++, await sleep(50), { status: "sent" as const, result: text });
+      const sent = card("s1");
+      const [one, two] = await Promise.all([cards.answer(store, sent, { send: true, text: "Ship it Tuesday." }, slow), cards.answer(store, sent, { send: true }, slow)]);
+      assert.deepEqual([posts, one!.status, one!.final, one!.result, two!.status], [1, "sent", "Ship it Tuesday.", "Ship it Tuesday.", "answered"]);
+      const failed = card("s2");
+      const gone = await cards.answer(store, failed, { send: true }, async () => ({ status: "failed", result: "channel_not_found" }));
+      assert.deepEqual([gone!.status, gone!.result], ["failed", "channel_not_found"]);
+      assert.equal(cards.outcomes(store).lines.split("\n")[1], "[Update: the send to C_ENG didn't go: channel_not_found]");
+      fs.writeFileSync(path.join(store.dir, "s3.json"), JSON.stringify({ ...cards.list(store)[0], id: "s3", status: "answered" }));
+      cards.recover(store);
+      assert.equal(cards.list(store).find((c) => c.id === "s3")!.status, "maybe_sent");
+    },
+  ],
+  [
+    "send: a click in fake mode posts the owner's edited text to the fake Slack and a second click does nothing",
+    async () => {
+      const f = folders();
+      fs.mkdirSync(path.join(f.data, "approvals"), { recursive: true });
+      fs.writeFileSync(path.join(f.data, "approvals", "c3.json"), JSON.stringify({ id: "c3", at: new Date().toISOString(), channel: "eng", text: "x", status: "pending", told: false, surface: "web" }));
+      const s = await start(f);
+      const first = await s.post("/approve", { id: "c3", action: "edit", text: "edited text" });
+      assert.deepEqual([first.status, first.final, JSON.parse(first.result.content[0].text).sent_text], ["sent", "edited text", "edited text"]);
+      assert.deepEqual(await s.post("/approve", { id: "c3", action: "send" }), first);
+      s.kill();
+    },
+  ],
+  [
+    "send run: only the exact input is allowed (same keys and values)",
+    async () => {
+      const input = { channel_id: "C1", message: "hi", thread_ts: "1.2" };
+      assert.equal(sameInput({ thread_ts: "1.2", message: "hi", channel_id: "C1" }, input), true);
+      assert.equal(sameInput({ ...input, channel_id: "C2" }, input), false);
+      assert.equal(sameInput({ ...input, message: "hi!" }, input), false);
+      assert.equal(sameInput({ ...input, reply_broadcast: true }, input), false);
+      assert.equal(sameInput({ channel_id: "C1", message: "hi" }, input), false);
+    },
+  ],
+  [
+    "send run: over the fake Slack it posts exactly the given text and reports sent; a tool the server lacks, or a call the gate denies, gives failed and posts nothing",
+    async () => {
+      const slack = loadSlack(path.join(root, "fixtures", "slack.json"));
+      const eng = slack.channels.C_ENG.messages;
+      const before = eng.length;
+      const text = `send run check ${crypto.randomUUID()}`;
+      const sent = await runSend(slackServer(slack, "Bhanu"), "mcp__slack__send_message", { channel: "eng", text });
+      assert.equal(sent.status, "sent", JSON.stringify(sent));
+      assert.deepEqual(eng.slice(before).map((m) => m.text), [text]);
+      const none = await runSend(slackServer(slack, "Bhanu"), "mcp__slack__no_such_tool", { channel: "eng", text });
+      assert.equal(none.status, "failed", JSON.stringify(none));
+      assert.match(String(none.result), /nothing was sent/);
+      assert.equal(eng.length, before + 1, "the refused run posted nothing");
+      // The prompt can't carry a key set to undefined, so the model's call differs from what the gate allows.
+      const denied = await runSend(slackServer(slack, "Bhanu"), "mcp__slack__send_message", { channel: "eng", text, reply_to: undefined });
+      assert.equal(denied.status, "failed", JSON.stringify(denied));
+      assert.equal(eng.length, before + 1, "the denied call posted nothing");
     },
   ],
   [

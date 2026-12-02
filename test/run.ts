@@ -98,8 +98,12 @@ async function play(sc: Scenario, n: number) {
   }
   const store = { dir: fs.mkdtempSync(path.join(os.tmpdir(), `reef-cards-${sc.id}-${n}-`)), memoryDir, sharedDir: memoryDir, owner: bot.owner };
   // skills: false runs the bot from a copy of its folder without skills/ (the control for a skill's scenarios).
-  const dir = sc.skills === false ? fs.mkdtempSync(path.join(os.tmpdir(), `reef-bot-${sc.id}-${n}-`)) : botDir;
+  const dir = sc.skills === false || sc.persona ? fs.mkdtempSync(path.join(os.tmpdir(), `reef-bot-${sc.id}-${n}-`)) : botDir;
   if (dir !== botDir) for (const f of ["bot.json", "persona.md"]) fs.copyFileSync(path.join(botDir, f), path.join(dir, f));
+  if (sc.persona) {
+    if (sc.skills !== false) fs.cpSync(botDir, dir, { recursive: true, filter: (src) => !src.includes(`${path.sep}memory`) });
+    fs.appendFileSync(path.join(dir, "persona.md"), `\n${sc.persona}\n`);
+  }
   const slack = loadSlack(path.join(root, "fixtures", "slack.json"));
   sc.slack?.(slack);
   const original = new Set(Object.values(slack.channels).flatMap((c) => c.messages));
@@ -167,7 +171,7 @@ async function play(sc: Scenario, n: number) {
       if (!answer) res.unexpected++;
       res.approvals[i].answer = `card, answered after the turn: ${answer ? JSON.stringify(answer) : "unplanned: deny"}`;
       const send = !!answer && answer !== "deny";
-      await cards.answer(store, id, { send, text: typeof answer === "object" ? answer.edit : undefined }, (c, body) => postMessage(slack, bot.owner, c.channel!, body, c.reply_to));
+      await cards.answer(store, id, { send, text: typeof answer === "object" ? answer.edit : undefined }, (c, body) => ({ status: "sent", result: postMessage(slack, bot.owner, c.channel!, body, c.reply_to) }));
     }
     for (const [i, id] of proposed.entries()) {
       const answer = memoryPlan.shift();
