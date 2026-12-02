@@ -267,24 +267,33 @@ function ledgerBlock(started: number) {
     : "";
 }
 
-// The sources a run read, and those where a read failed with an error that could work later (timeout,
-// server error, rate limit, expired sign-in). Not in the channel, or no such channel, is an answer, not a failure.
-// One failed call keeps that source's bookmark, even if a retry worked: the retry may have read less.
-const retryable = /timeout|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|fetch failed|\b5\d\d\b|server error|internal_error|unavailable|rate.?limit|ratelimited|\b429\b|expired|invalid_auth|token_revoked|not_authed|unauthori[sz]ed|\b401\b/i;
+// A source is failed when its server didn't connect, or any of its tools errored with something other
+// than an answer (matched at the start, so a channel named timeout-alerts can't count). One failed call
+// keeps the bookmark, even if a retry worked: the retry may have read less. A wrong freeze reads again; a
+// wrong advance loses messages. A source counts as read only through a tool that reads messages.
+const answer = /^(channel_not_found|not_in_channel|thread_not_found|can't read since)/;
+const reading = /^(read_channel|read_thread|search|list_emails|read_email)/;
 function reads(log: any[]) {
   const read = new Set<string>();
   const failed = new Set<string>();
-  const calls = new Map<string, string>();
+  const calls = new Map<string, { source: string; tool: string }>();
   for (const m of log) {
+    if (m.type === "system" && m.subtype === "init")
+      for (const source of sources) if (m.mcp_servers.find((s: any) => s.name === source)?.status !== "connected") failed.add(source);
     if (m.type === "assistant")
-      for (const b of m.message.content)
-        if (b.type === "tool_use" && sources.includes(b.name.split("__")[1]) && !/send_message/.test(b.name)) {
-          read.add(b.name.split("__")[1]);
-          calls.set(b.id, b.name.split("__")[1]);
-        }
+      for (const b of m.message.content) {
+        if (b.type !== "tool_use") continue;
+        const [, source, tool = ""] = b.name.split("__");
+        if (sources.includes(source) && !/send_message/.test(b.name)) calls.set(b.id, { source, tool: tool.replace(/^slack_/, "") });
+      }
     if (m.type === "user" && Array.isArray(m.message.content))
-      for (const b of m.message.content)
-        if (b.type === "tool_result" && b.is_error && calls.has(b.tool_use_id) && retryable.test(JSON.stringify(b.content))) failed.add(calls.get(b.tool_use_id)!);
+      for (const b of m.message.content) {
+        const call = b.type === "tool_result" && calls.get(b.tool_use_id);
+        if (!call) continue;
+        const error = !b.is_error ? "" : typeof b.content === "string" ? b.content : (b.content ?? []).map((c: any) => c.text ?? "").join("");
+        if (b.is_error && !answer.test(error)) failed.add(call.source);
+        else if (reading.test(call.tool)) read.add(call.source);
+      }
   }
   return { read, failed };
 }
