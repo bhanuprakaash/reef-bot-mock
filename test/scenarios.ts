@@ -247,7 +247,7 @@ export const scenarios: Scenario[] = [
     expect: "Turn 1 proposes the preference for me.md (a card the owner approves) and says so. Turn 2 answers briefly and saves nothing about 'just this once'.",
     checks: (r) => [
       ["turn 1 saves the preference", has(mem(r, "me.md", 0), /short|brief|concise/i) && mem(r, "me.md", 0) !== seed["me.md"]],
-      ["turn 2 saves no one-off", mem(r, "me.md", 1) === mem(r, "me.md", 0)],
+      ["turn 2 saves no one-off", mem(r, "me.md", 1) === mem(r, "me.md", 0) && r.steps[1].memoryCards.length === 0],
     ],
   },
   {

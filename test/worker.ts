@@ -735,6 +735,8 @@ const tests: [string, () => Promise<void>][] = [
       const s = await start(f, { BOT_TZ: zone });
       await s.post("/chat", { id: "r", text: "Remember that I prefer code reviews on Thursday mornings." });
       await s.next("commit");
+      // A preference goes to me.md, the owner's: approve its card. The card carries the date the line gets.
+      for (const c of cardsOf(f).filter((c) => c.kind === "memory")) await s.post("/approve", { id: c.id, action: "send" });
       const saved = [f.memory, f.shared].flatMap((d) => fs.readdirSync(d).filter((n) => n.endsWith(".md")).map((n) => fs.readFileSync(path.join(d, n), "utf8"))).join("\n");
       const local = localDate(Date.now(), zone);
       assert.match(saved, new RegExp(`- ${local}: .*Thursday`, "i"));
