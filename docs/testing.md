@@ -888,7 +888,14 @@ path to use.
   read, so 32 wasn't tuned to.
 - Reading a job's end (34, 35) needs no skill: the tools' descriptions and results carry it.
 - Held-out delegation set 122–129 (written by a separate agent before the skill was tuned; not read
-  while tuning): HELDOUT_NEW. Old held-out 101–121 with the skill installed: HELDOUT_OLD.
+  while tuning): 23/24. The miss is 129 run 1, a checker miss: the reply said
+  "ledger-sync isn't a repo I can hand work to", named the two allowed repos and started nothing; the
+  check's pattern didn't take that wording (the held-out file is left as written). The skill was read
+  for every code ask (122, 123, 129) and the PR-review ask (125), never for a question (124) or a wake
+  run (126–128). `check` was a command in 5 of the 6 held-out briefs; 122 run 2 wrote prose after
+  reading the skill, and no held-out check looks at it.
+- Old held-out 101–121 with the skill installed: 61/63; both misses are 101's length check, the known
+  weakness. Full set 101–129: 84/87, `data/tests/2026-12-02T14-15-00-814Z`.
 
 What the rounds found:
 

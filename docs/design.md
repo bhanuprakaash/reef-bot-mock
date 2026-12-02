@@ -510,7 +510,7 @@ them.
 
 ## Coding jobs
 
-Group 7, 2026-12-02 (issue #6 items 26, 27, 35, 37, 46; roadmap 7). `src/jobs.ts`; the SDK checks
+Group 7, 2026-12-02 (issue #6 items 26, 27, 35, 37, 46; roadmap 7), one PR. `src/jobs.ts`; the SDK checks
 behind these choices are in testing.md, "Coding-job SDK checks". Product comparisons: research.md,
 "Coding handoff products".
 
@@ -578,8 +578,10 @@ behind these choices are in testing.md, "Coding-job SDK checks". Product compari
   job's words. A crash between the click and the push is "may have been pushed", never pushed again.
   Merge is the owner's. Checked by hand once: bhanuprakaash/repo-from-bot#2, left open as evidence.
 - **The delegation skill** (`bots/catchup/skills/delegate-code/`): when to start a job and how to fill
-  the brief. How to read a job stays in the tools' descriptions and results. Measured in testing.md:
-  the four tuning scenarios passed 12/12 before the skill existed.
+  the brief. How to read a job stays in the tools' descriptions and results. What it adds is a `check`
+  the verifier can run: without it the bot wrote prose there (0/3 runnable), with it `npm test` (3/3;
+  held-out 5/6). When to delegate and reading a job's end passed without it. Held-out 122–129: 23/24,
+  the miss a checker one (testing.md).
 - **Not built:** running a skill's scripts (item 47, out of Group 7); injection scenarios aimed at jobs
   (item 42, Group 9); watching a job in the desktop app's Code tab (a by-hand check).
 
