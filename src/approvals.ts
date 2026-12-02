@@ -45,8 +45,9 @@ const same = (a = "", b = "") => a.replace(/\s+/g, " ").trim() === b.replace(/\s
 // A change to me.md, the owner's own file: nothing is written until they approve. Returns why it can't be
 // proposed, or nothing once the card is made.
 export function proposeMemory(s: Store, id: string, change: { file: string; old?: string; text: string; date: string }) {
-  if (list(s).some((c) => c.kind === "memory" && c.status === "discarded" && same(c.old, change.old) && same(c.text, change.text)))
-    return `${s.owner} already declined this change to ${change.file}; don't propose it again.`;
+  const equal = list(s).filter((c) => c.kind === "memory" && same(c.old, change.old) && same(c.text, change.text));
+  if (equal.some((c) => c.status === "discarded")) return `${s.owner} already declined this change to ${change.file}; don't propose it again.`;
+  if (equal.some((c) => c.status === "pending")) return `This change to ${change.file} is already waiting for ${s.owner}'s answer.`;
   write(s, { id, at: new Date().toISOString(), kind: "memory", ...change, status: "pending", told: false, surface: "web" });
 }
 
@@ -75,20 +76,25 @@ export async function answer(s: Store, id: string, a: { send: boolean; text?: st
   let card = get(s, id);
   if (!card || card.status !== "pending") return card;
   if (card.kind === "memory") {
-    const c = card;
-    const p = memoryPath({ shared: s.sharedDir, bot: s.memoryDir }, c.file!);
-    const final = a.text ?? c.text;
-    // Applied here, with no model call. An edit whose `old` no longer matches once is stale: me.md changed since.
-    card = await locked({ shared: s.sharedDir, bot: s.memoryDir }, (): Card => {
-      if (!a.send) return { ...c, status: "discarded", told: false };
+    const p = memoryPath({ shared: s.sharedDir, bot: s.memoryDir }, card.file!);
+    // Applied here, with no model call, the card read and written under the lock so a second click applies
+    // nothing. An edit whose `old` no longer matches once is stale: me.md changed since.
+    return locked({ shared: s.sharedDir, bot: s.memoryDir }, () => {
+      const c = get(s, id)!;
+      if (c.status !== "pending") return c;
+      const final = a.text ?? c.text;
+      const done = (status: Status): Card => {
+        const next = { ...c, status, ...(status === "applied" ? { final } : {}), told: false };
+        write(s, next);
+        return next;
+      };
+      if (!a.send) return done("discarded");
       const body = fs.existsSync(p) ? fs.readFileSync(p, "utf8") : "# Me: who the owner is and how they like things\n";
       if (c.old === undefined) writeMemory(p, `${body}- ${c.date}: ${final.replace(/^- /, "")}\n`);
-      else if (body.split(c.old).length !== 2) return { ...c, status: "stale", told: false };
-      else writeMemory(p, body.replace(c.old, final).replace(/\n\n+/g, "\n"));
-      return { ...c, status: "applied", final, told: false };
+      else if (body.split(c.old).length !== 2) return done("stale");
+      else writeMemory(p, body.replace(c.old, () => final).replace(/\n\n+/g, "\n"));
+      return done("applied");
     });
-    write(s, card);
-    return card;
   }
   const draftPath = card.draft && progressFile(s.memoryDir, card.draft.id);
   if (card.draft && hash(draftPath!) !== card.draft.hash) card = { ...card, status: "stale", told: false };

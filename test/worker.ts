@@ -12,6 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import { seed } from "./scenarios.ts";
 import { loadBot, localDate, localTime, nextSlot, stamp, zoned } from "../src/bot.ts";
 import { loadGmail, loadSlack, readMemory, rollDone } from "../src/tools.ts";
+import * as cards from "../src/approvals.ts";
 import { scenarios } from "./scenarios.ts";
 
 const root = path.join(import.meta.dirname, "..");
@@ -330,6 +331,13 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(cardsOf(f).length, 2, "no second card for the declined change");
       assert.ok(toolResults(runs(f)[2].log).some((r) => /already declined/.test(r)), "the tool said the owner declined it");
       assert.equal(fs.readFileSync(me, "utf8"), applied);
+      // A whole line replaced keeps its bullet.
+      await s.post("/chat", { id: "g4", text: "Use edit_memory on me.md to replace the line '- Bhanu is a backend engineer on the platform team.' with '- Bhanu is a backend engineer on the payments team.'" });
+      await s.next("commit", 4);
+      const line = cardsOf(f).find((c) => c.status === "pending" && /payments/.test(c.text));
+      assert.ok(line, JSON.stringify(cardsOf(f)));
+      assert.equal((await s.post("/approve", { id: line.id, action: "send" })).status, "applied");
+      assert.match(fs.readFileSync(me, "utf8"), /\n- Bhanu is a backend engineer on the payments team\.\n/);
       s.kill();
     },
   ],
@@ -346,6 +354,16 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal((await s.post("/approve", { id: "m1", action: "send" })).status, "stale");
       assert.equal(fs.readFileSync(me, "utf8"), "# Me: who the owner is and how they like things\n- Bhanu is a platform lead.\n");
       s.kill();
+      // An equal change already waiting is refused; replacement text is taken as it is ($& is not a pattern);
+      // a second click applies nothing.
+      const store = { dir: path.join(f.data, "approvals"), memoryDir: f.memory, sharedDir: f.shared, owner: "Bhanu" };
+      const change = { file: "me.md", old: "platform lead", text: "platform lead ($& costs)", date: "2026-12-02" };
+      assert.equal(cards.proposeMemory(store, "m2", change), undefined);
+      assert.match(cards.proposeMemory(store, "m3", change)!, /already waiting/);
+      const post = () => assert.fail("a memory card posts nothing");
+      const [one, two] = await Promise.all([cards.answer(store, "m2", { send: true }, post), cards.answer(store, "m2", { send: true }, post)]);
+      assert.deepEqual([one!.status, two!.status], ["applied", "applied"]);
+      assert.equal(fs.readFileSync(me, "utf8"), "# Me: who the owner is and how they like things\n- Bhanu is a platform lead ($& costs).\n");
     },
   ],
   [

@@ -239,7 +239,7 @@ export async function runTurn(t: Turn) {
           const refused = t.propose(toolUseID, {
             file: "me.md",
             ...(edit ? { old: String(input.old) } : {}),
-            text: String(edit ? input.new : input.line).replace(/^- /, ""),
+            text: edit ? String(input.new) : String(input.line).replace(/^- /, ""),
             date: localDate(now, t.bot.timezone),
           });
           if (refused) return { behavior: "deny", message: refused };

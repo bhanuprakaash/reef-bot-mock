@@ -204,7 +204,10 @@ export async function locked<T>(d: Dirs, fn: () => T): Promise<T> {
     } catch (e: any) {
       if (e.code !== "EEXIST") throw e;
     }
-    const pid = Number(fs.existsSync(lock) && fs.readFileSync(lock, "utf8"));
+    let pid = 0;
+    try {
+      pid = Number(fs.readFileSync(lock, "utf8"));
+    } catch {} // released in between: try again
     if (pid && !alive(pid)) fs.rmSync(lock, { force: true });
     else if (Date.now() > end) throw new Error("memory is busy (another bot is writing); try again");
   }
@@ -235,7 +238,7 @@ export function memoryServer(dirs: Dirs, mode: string, emit: Emit, touched: Set<
         // The owner's date, not UTC's: a save at 1am in India is still today there.
         const entry = `- ${localDate(Date.now(), tz)}: ${line.replace(/^- /, "")}`;
         await locked(dirs, () => writeMemory(p, `${fs.existsSync(p) ? fs.readFileSync(p, "utf8") : `# ${path.basename(p, ".md")}\n`}${entry}\n`));
-        touched.add(path.basename(p));
+        touched.add(memoryName(file));
         emit({ type: "memory", action: "remember", file: path.basename(p), text: entry });
         return text(`saved to ${path.basename(p)}.${unseen}`);
       },
@@ -254,7 +257,7 @@ export function memoryServer(dirs: Dirs, mode: string, emit: Emit, touched: Set<
           writeMemory(p, body.replace(old, replacement).replace(/\n\n+/g, "\n"));
         });
         if (error) return fail(error);
-        touched.add(path.basename(p));
+        touched.add(memoryName(file));
         emit({ type: "memory", action: "edit", file: path.basename(p), text: replacement || `removed: ${old}` });
         return text(`updated ${path.basename(p)}.${unseen}`);
       },

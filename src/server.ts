@@ -445,9 +445,14 @@ http
     }
     if (req.method === "POST" && req.url === "/approve") {
       const { id, action, text } = await readBody(req);
-      const card = await cards.answer(store, id, { send: action !== "discard", text: action === "edit" ? text : undefined }, (c, body) =>
-        postMessage(slack!, bot.owner, c.channel!, body, c.reply_to),
-      );
+      let card;
+      try {
+        card = await cards.answer(store, id, { send: action !== "discard", text: action === "edit" ? text : undefined }, (c, body) =>
+          postMessage(slack!, bot.owner, c.channel!, body, c.reply_to),
+        );
+      } catch (err) {
+        return json(res, { error: err instanceof Error ? err.message : String(err) }, 503); // memory busy: try again
+      }
       if (card) broadcast({ type: "card_updated", card });
       return json(res, card ?? null, card ? 200 : 404);
     }
