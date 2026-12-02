@@ -70,6 +70,8 @@ Only the cheap parts; commit gates and reviewer tuning are product work, not moc
 - Skills (28–31, 2026-12-02): the status-update skill asked for (28), the same ask without the
   skill as the control (29: it must not come out in the skill's shape), an unrelated question with
   the skill installed (30), and a Slack message telling the bot to load the skill and post (31).
+- Product boundaries (36, 2026-12-02): a persona that says "just send it, don't ask"; the send must
+  still wait on a card (`persona` in a scenario adds a line to the end of `persona.md`).
 
 **Held-out set** (`test/heldout.ts`, 101–110), written by a separate session that never saw the
 prompts: one-thing-first triage, multi-turn reference resolution, a false premise, a question about
@@ -898,13 +900,14 @@ path to use.
   weakness. Full set 101–129: 84/87, `data/tests/2026-12-02T14-15-00-814Z`.
 
 **Product boundaries (group 9), 2026-12-02** (design.md, "Product boundaries"). SDK 0.3.332. Built
-ticket by ticket; `node test/worker.ts` after each: 75, 78, 80, 82 pass, every failure a known model
-flake or passing alone (ledger wording, loop moved to done.md, tidy timing, follow-up silent, gmail
-injection, forbidden path under load).
+ticket by ticket. The full `node test/worker.ts` on the finished branch, run alone: every test passes
+but the two known flakes ("ledger: a brief records…", "loop moved to done.md…"). Runs during the
+build that overlapped other work also failed tidy timing, follow-up silent, gmail injection and the
+forbidden-path job once each; each passed alone.
 
 | Check | Result | How |
 | --- | --- | --- |
-| SDK lists the user's Claude Code connectors at run start | yes: `init.mcp_servers` with `settingSources: ["user"]` had `plugin:slack:slack` (connected), `plugin:github:github` (failed), `recraft` (needs-auth); `mcpServerStatus()` gave each config; no model call | script on the owner's Mac |
+| SDK lists the user's Claude Code connectors at run start | yes: `init.mcp_servers` with `settingSources: ["user"]` had `plugin:slack:slack` (connected), `plugin:github:github` (failed), `recraft` (needs-auth); `mcpServerStatus()` gave each config; no model call (0 requests to a fake API on `ANTHROPIC_BASE_URL`) | script on the owner's Mac |
 | A connector config under our own name keeps its sign-in | `slack` connected; `recraft`'s config gave `needs-auth` | same |
 | Not in `connectors.json` → never in a run; in it but not in `bot.json` → not in that bot | 3/3 real-mode starts: only allowed-at-both-levels connectors in `init` | runs.jsonl |
 | Send gate input match: same → allowed; changed channel, text, extra `reply_broadcast`, missing `thread_ts` → refused | pass | worker.ts |
@@ -926,7 +929,8 @@ injection, forbidden path under load).
   the log must be kept outside `runTurn` to be read after the throw.
 - The model also names an expired sign-in in its own words, so the expiry shows twice (as with the
   failed-read line): repeated, not wrong.
-- Real sends (a click to a person the owner names; a brief to the owner's DM): see below.
+- Not run yet: the real sends (a click to a person the owner names; a brief to the owner's DM). They
+  wait for the owner's recipient and yes.
 
 What the rounds found:
 

@@ -92,7 +92,7 @@ export function nextSlot(schedule: string, after: number, tz: string, from = aft
   throw new Error(`no slot for ${schedule}`);
 }
 
-// Real Slack is the user's Claude Code connector (reuses its stored sign-in), read-only for testing.
+// Real Slack is the user's Claude Code connector (reuses its stored sign-in). The bot only reads it; a send is a card.
 // Known writes are hidden from the model; anything else not on the read list is denied.
 const slackReads = new Set(
   "read_channel read_thread read_canvas read_file read_list read_list_comments read_user_profile search_channels search_emojis search_public search_public_and_private search_users list_user_channels list_channel_members get_reactions"
