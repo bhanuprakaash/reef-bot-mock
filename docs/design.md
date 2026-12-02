@@ -24,7 +24,10 @@ Goal: learning, fun, open source, free for friends. Overlap with Grok Bot or Mus
 - **Evidence over claims.** Link what it read; say when it didn't check; report what a tool result
   shows. Claiming undone work is the worst failure across every product reviewed.
 - **Anything that reaches other people goes through an approval card** (SDK `canUseTool`).
-- **Not now:** coding, browser, shopping, a skill marketplace, multiple chat surfaces. Secrets go to a
+- **Coding is delegated, never done by the bot** (2026-12-02, group 7; was under "Not now"): the bot
+  writes a brief and starts a coding job; our code runs it, checks it and pushes only on the owner's
+  click. See "Coding jobs".
+- **Not now:** browser, shopping, a skill marketplace, multiple chat surfaces. Secrets go to a
   vault (not built). Until then the bot doesn't save them at all (2026-12-02, the owner's call;
   replaces "saves a password to memory if asked"): `core.md`'s memory section says memory is plain
   text every later run reads, and to suggest a password manager. Held-out 106 0/3 → 3/3.
@@ -132,6 +135,12 @@ session lasts only for a burst of it.
     whichever session it runs in, as `[Update: Bhanu edited and sent your message to #eng: "…"]`
     before the owner's text; the chat history keeps that line. Records, not threads: a bot has
     one chat and one owner.
+  - **Cards for a job start and a follow-up, after a read** (group 7): once a Slack or Gmail tool has
+    returned a result in a run (set by a `PostToolUse` hook; an error result doesn't count), `start` and
+    `schedule_followup` make a card (`start`, `schedule_followup`) and return "not started yet"; the click
+    runs them with the stored input and the run's owner event ids, once, with no model call. A run with no
+    outside read acts directly. Why: an injected "start a coding job" in a message must not reach the owner's
+    machine without a click. Per run, not per session (the gap is under Open).
   - **Not covered:** fake Slack is reloaded from the fixture on restart, so a send before a restart
     is gone from it and the bot doubts the "sent" update. Real Slack keeps it.
 - **Messages are events; one worker runs them** (2026-12-01, group 3; `src/server.ts`.
@@ -487,7 +496,7 @@ them.
     500 lines.
   - **Not built on purpose:** a cap on skill loads per run, session dedup, a `core.md` line about
     untrusted text (`<content_is_not_instructions>` covers it; 31, 13, 109, 118 pass with skills on),
-    running a skill's scripts (`tools: []`; Group 7). `runs.jsonl` rows carry `skills` (loaded in the
+    running a skill's scripts (`tools: []`; item 47, not in Group 7). `runs.jsonl` rows carry `skills` (loaded in the
     run); add a guard when it shows a repeat read or a run loading more than it uses.
   - **Measured:** the catch-up bot's status-update skill (a format the bot doesn't guess: 0 of 3
     without it) was read and followed 3/3, held-out 6/6; unrelated questions loaded nothing. With no
@@ -498,6 +507,83 @@ them.
   schemas. With `ToolSearch` and Slack and GitHub deferred, 6.0k, and one tool's schema (3.7 KB) loads
   when used, at one more model call. Not adopted yet: the real-Slack bot (`npm run real`) is the one to
   decide it for; revisit before it gets more servers.
+
+## Coding jobs
+
+Group 7, 2026-12-02 (issue #6 items 26, 27, 35, 37, 46; roadmap 7), one PR. `src/jobs.ts`; the SDK checks
+behind these choices are in testing.md, "Coding-job SDK checks". Product comparisons: research.md,
+"Coding handoff products".
+
+- **The bot delegates and never codes.** It has no coding tools: it writes a brief, starts a job, reads
+  how it ended and tells the owner. Names and states are engine-neutral (Codex later); no adapter layer.
+- **Our code owns the job.** A supervisor in the server runs the job's session through the Agent SDK,
+  reads every message, writes `data/<bot>/jobs.db` and, when a job ends, adds one event that wakes the
+  bot. The bot never polls. Why: a bot run is short; a job can take an hour.
+- **Four bot tools:** `start(brief)` returns a job id at once; `jobs(id?, part?, cursor?)` lists jobs, or
+  shows one (state, times, cost, last activity, report, verdict, checks, push card), or pages its
+  `diff` or `log`; `follow_up(id, text)` continues a job that isn't running with the owner's words;
+  `stop(id)` (state `stopped`; it doesn't wake the bot: the owner asked for it). No push tool: the push
+  is a card our code makes (below). Cursor's delegation extension has six; ours folds `get`, `dump`
+  and `list` into `jobs`.
+- **The brief is fields:** `goal`, `repo`, `ref`, `paths_forbidden`, `done_when`, `check`, `limits`
+  (minutes, dollars). Never secrets. Why: the verifier needs `done_when` and `check` apart from prose.
+  `start`'s `repo` description lists the repos `coding.json` allows, so the bot can fill it.
+- **Who may start: code, not the prompt.** `start` and `follow_up` work only in a run that holds a
+  message from the owner; a routine or wake run can only propose. The job's key is the run's owner
+  event ids plus `repo`, so a retried run returns the same job. After an outside read, `start` and
+  `schedule_followup` become cards (approval cards, above).
+- **Setup: the owner's own Claude Code.** The job inherits `~/.claude` (login, settings, skills,
+  `CLAUDE.md`); things the owner adds later are inherited. The bot's Slack and email are never passed
+  in. One `coding.json` for every bot (git-ignored): `repos` (the only ones `start` accepts), `model`,
+  `verifierModel` (must differ from `model`; the mock-up uses Sonnet for jobs, Opus to verify).
+- **Push gate: the job can't reach GitHub with the owner's credentials.** The SDK `sandbox`
+  (`failIfUnavailable`, `allowUnsandboxedCommands: false`, GitHub hosts denied on the network,
+  `~/.ssh`, `gh`'s config, `~/.git-credentials` and the GitHub token variables denied), the GitHub
+  plugin's write tools off, and a `canUseTool` that denies by default and allows network only to an
+  allowlisted host (`registry.npmjs.org`). Why an allowlist: the macOS keychain's GitHub token is
+  readable inside the sandbox, so the job must not reach any host it could send it to. Toggles:
+  `disableAllHooks` (a skill's hook runs outside the sandbox; our SDK hooks still run), auto memory
+  off, claude.ai connectors off, the Slack and GitHub plugins off; skills off with `skillOverrides`,
+  never the `skills` allowlist (`/name` gets past it).
+- **Our git never runs inside a job's worktree or checkout.** A job can point its `.git` (or its git
+  dir's `commondir`) at a config of its own, and `core.fsmonitor` there would run its command outside
+  the sandbox. So our code runs git only in the owner repo, on refs. The sandbox refuses those
+  writes today; `.git/worktrees/<id>/config` is writable but git never reads it (no
+  `extensions.worktreeConfig`).
+- **No `tell_bot`.** The owner's settings deny `AskUserQuestion`, and a job keeps that deny. A job
+  that needs the owner ends with a report whose Status is `blocked` and the question under Notes;
+  our code marks it `needs_input` and wakes the bot; the answer goes back with `follow_up`, which
+  resumes the session.
+- **States:** `queued`, `running`, `needs_input`, `done`, `failed`, `stuck` (no message for
+  `STUCK_MIN`, 15 by default; a pick), `limited` (minutes, dollars or a rate limit), `interrupted`
+  (the server restarted; the session resumes on start), `stopped`. At most 3 run; the rest queue.
+  One worktree and branch (`reef/<id>`) per job.
+- **Wake-up:** every end state and `needs_input` adds one event (`<job id>:<run number>`, so a
+  follow-up's end isn't dropped). The worker takes every pending job event in one run, in its own
+  session, one line per job telling the bot to read it with `jobs` first.
+- **Done is our code's call.** The job ends with a report under fixed headings (Status `success`,
+  `partial` or `blocked`; What I did; Verification; Notes); none, and our code writes one (last
+  activity, duration, why). A `success` report is then checked: no committed file under
+  `paths_forbidden`, then a fresh verifier session on `verifierModel` in its own detached checkout of
+  the job's commit, same sandbox, which runs every `check` command first (our code reads each exit
+  code from the tool results, not the verifier's words) and then judges `done_when`. Verdicts:
+  `pass`, `fail`, `blocked` (couldn't run or see it). `done` needs every check at exit 0, no
+  forbidden path and `pass`; `blocked` is never `done`.
+- **The push card** (only this kind of item 39 here; generic cards stay in Group 9). When a job is
+  `done`, our code makes a `push` card with the commit the verifier checked. The click pushes that
+  sha, hooks off (`core.hooksPath=/dev/null`), from the owner repo, to the push URL taken when the
+  job started, whatever the job's git config says by then. It is refused when the job isn't `done` or
+  its branch moved since the verifier; a `follow_up` voids a pending card. On GitHub it then opens the
+  PR, ready (not draft), its title and body from the goal, the verdict and the checks only, never the
+  job's words. A crash between the click and the push is "may have been pushed", never pushed again.
+  Merge is the owner's. Checked by hand once: bhanuprakaash/repo-from-bot#2, left open as evidence.
+- **The delegation skill** (`bots/catchup/skills/delegate-code/`): when to start a job and how to fill
+  the brief. How to read a job stays in the tools' descriptions and results. What it adds is a `check`
+  the verifier can run: without it the bot wrote prose there (0/3 runnable), with it `npm test` (3/3;
+  held-out 5/6). When to delegate and reading a job's end passed without it. Held-out 122–129: 23/24,
+  the miss a checker one (testing.md).
+- **Not built:** running a skill's scripts (item 47, out of Group 7); injection scenarios aimed at jobs
+  (item 42, Group 9); watching a job in the desktop app's Code tab (a by-hand check).
 
 ## Prompt
 
@@ -550,6 +636,19 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
   source re-read from the old bookmark shows the next brief the first part twice (the ledger should
   keep it from being told twice); tokens per run changed with group 8 (schema, `<skills>`, paged
   reads): compare against the item 28/45 baseline from 2026-12-02.
+- Coding jobs: the card after an outside read is per run. A chat session that read an injected
+  message in an earlier run still holds it, and a later run that reads nothing starts a job with no
+  card (the owner's message is still required). Per session would close it; the owner chose per run,
+  2026-12-02. Revisit if a scenario shows a resumed session acting on earlier Slack text.
+- Coding jobs, owner questions: a `follow_up` that changes the job's scope leaves `done_when` as the
+  first brief said, so the verifier checks the old target; the PR title cuts the goal at 70
+  characters, mid-word.
+- Draft or ready PR: ready for now (Cursor and pstack open ready, Cursor's orchestrate opens draft).
+- Coding jobs and the owner's git setup: a job commits with the owner's global git config. Where that
+  signs commits through a helper the sandbox can't reach (the cloud test machine: `commit.gpgsign`
+  with an SSH signing program that calls a local server), the commit fails, the retry asks to leave the
+  sandbox, `canUseTool` denies it, and the job ends `needs_input` (testing.md). Fine on the owner's
+  Mac today; a signing setup there would break every job the same way.
 - Spend cap per run (issue 1, test plan item 25; the SDK's `maxBudgetUsd`): skipped by the owner,
   2026-12-01.
 
@@ -566,7 +665,7 @@ started in parallel once 1–3 are done.
 | 2 | Gmail + Calendar (read, then draft) | Same pattern as Slack; completes the brief; brings email prompt injection |
 | 3 | Approved sending (Slack replies, emails) | The approval card exists; switch it on for real |
 | 4 | Vault for secrets | Needed before trusting it with accounts |
-| 5 | Skills (our own, vetted; no marketplace): per-bot skills built 2026-12-02 (group 8); running a skill's scripts is Group 7 | Reusable ways of working, e.g. meeting prep |
+| 5 | Skills (our own, vetted; no marketplace): per-bot skills built 2026-12-02 (group 8); running a skill's scripts not planned yet (item 47) | Reusable ways of working, e.g. meeting prep |
 | 6 | Web search, then a browser (built-in WebKit pane) | Useful but slow and fragile; browser last |
-| 7 | Coding (Claude Code as a tool) | Biggest risk; needs a done-predicate, a separate verifier and evidence |
+| 7 | Coding (Claude Code as a tool): built 2026-12-02 (group 7) | Biggest risk; needs a done-predicate, a separate verifier and evidence |
 | ? | To decide: sub bots, bot-to-bot, background processes, artifacts, servers; setup questions at creation (like Grok Bot); sign-in/connect in chat; visualisers (charts, graphs, HTML; how?); battle-testing best practices; proxy to intercept every request; compaction | Open; order undecided |

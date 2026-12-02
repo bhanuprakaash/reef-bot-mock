@@ -16,7 +16,8 @@ export type Bot = {
 };
 export type Routine = { name: string; schedule: string; prompt: string; target?: string; skills?: string[] }; // schedule: "daily 08:30", "weekdays 09:00", "every 30m"
 export type Emit = (e: Record<string, unknown>) => void;
-export type Approve = (id: string, tool: string, input: Record<string, unknown>) => void; // shows the owner a card; the click does the send
+// Shows the owner a card; the click does it. Returns why there is no card (a job or follow-up that couldn't go), or nothing.
+export type Approve = (id: string, tool: string, input: Record<string, unknown>) => string | void;
 // A me.md change as a card; returns why it can't be proposed (the owner declined the same one), or nothing.
 export type Propose = (id: string, change: { file: string; old?: string; text: string; date: string }) => string | undefined;
 
@@ -107,6 +108,11 @@ const realSlackServer = {
   alwaysLoad: true,
 };
 const needsApproval = new Set(["mcp__slack__send_message"]);
+// Once a run has read Slack or email, what it starts or schedules may come from someone else's words: these wait for a click.
+const heldAfterReading: Record<string, string> = {
+  mcp__jobs__start: "Not started yet. This run has read Slack or email, so a card with this job is waiting for {owner}'s answer, and it starts when they click Start. Don't retry, and don't say it started.",
+  mcp__timers__schedule_followup: "Not set yet. This run has read Slack or email, so a card with this follow-up is waiting for {owner}'s answer, and it is set when they click Set. Don't retry, and don't say it is set.",
+};
 
 // Memory starts a new session's first message, not the system prompt: the SDK caches the system prompt
 // as one block, so a memory change there re-bills core and persona. MEMORY_AT=system puts it back.
@@ -172,6 +178,7 @@ export async function runTurn(t: Turn) {
   const startedAt = Date.now();
   const now = t.at ?? startedAt;
   const touched = new Set<string>(); // memory and progress files this turn's own tools wrote
+  let outside = false; // a Slack or Gmail tool has returned a result (not an error) in this run
   const last = t.sessionId ? seen.get(t.sessionId) : undefined;
   // Every file, not only what <known> shows: a file read on demand can change too (scenario 21).
   const files = memoryFiles(dirs);
@@ -229,6 +236,7 @@ export async function runTurn(t: Turn) {
       },
       resume,
       includePartialMessages: true,
+      hooks: { PostToolUse: [{ matcher: "^mcp__(slack|gmail)__", hooks: [async () => { outside = true; return {}; }] }] },
       canUseTool: async (name, input, { toolUseID }) => {
         if (real && name.startsWith("mcp__slack__") && !slackReads.has(name))
           return { behavior: "deny", message: "Slack is read-only in this test." };
@@ -251,6 +259,10 @@ export async function runTurn(t: Turn) {
             behavior: "deny",
             message: `Proposed, not written yet: me.md is ${t.bot.owner}'s own, so a change to it is a card they approve, and it's applied when they do. Don't retry.${unseen}`,
           };
+        }
+        if (outside && name in heldAfterReading) {
+          const refused = t.approve(toolUseID, name.replace(/^mcp__\w+__/, ""), input);
+          return { behavior: "deny", message: refused ?? heldAfterReading[name].replace("{owner}", t.bot.owner) };
         }
         if (!needsApproval.has(name)) return { behavior: "allow", updatedInput: input };
         // A card is only for a send that can go: the owner shouldn't approve one that then fails.
