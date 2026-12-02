@@ -11,7 +11,7 @@ Needs Node 22.6+ (runs TypeScript directly) and Claude Code signed in.
 ```sh
 npm install
 npm start          # fake Slack, http://127.0.0.1:4700
-npm run real       # CONNECTORS=connectors.json: your real Slack, read-only, http://127.0.0.1:4701
+npm run real       # CONNECTORS=connectors.json: your real Slack; sends only by card, http://127.0.0.1:4701
 npm test           # battle tests; see docs/testing.md
 ```
 
@@ -28,6 +28,8 @@ unset, Slack and Gmail are the fakes.
 connector's name in your Claude Code (plugin, MCP server). `bot.json` says which of those a bot uses:
 `"connectors": ["slack"]`. A connector needs both lists to reach a run; one missing from Claude Code is
 skipped with a line at start. Real runs reuse Claude Code's sign-in; the configs stay in memory.
+A card's click and a `slack_dm` brief send through a narrow run over the Slack connector; `SLACK_USER`
+(your Slack user id, e.g. `U…`) is where `slack_dm` briefs go.
 
 To see what goes to Anthropic: `npm run proxy`, then start `src/server.ts` with
 `ANTHROPIC_BASE_URL=http://127.0.0.1:4600`. Requests land in `data/captures/` (`PROXY_PORT` and
