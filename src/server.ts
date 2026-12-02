@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { discoverConnectors, interval, loadBot, localDate, nextSlot, runTurn, stamp, type Emit } from "./bot.ts";
+import { discoverConnectors, interval, loadBot, localDate, nextSlot, runSend, runTurn, stamp, type Emit } from "./bot.ts";
 import * as cards from "./approvals.ts";
 import { jobsServer, openJobs, type Brief } from "./jobs.ts";
 import { ensureMemory, followupError, loadGmail, loadSlack, meDuplicates, notifyServer, postMessage, saveTidyHashes, scheduleFollowup, skillFile, skillLead, skillNames, skillsBlock, tidyChanged, tidyCode, timersBlock, timersServer, unknownSkill, type Followup, type Staged } from "./tools.ts";
@@ -594,7 +594,9 @@ http
       let card;
       try {
         card = await cards.answer(store, id, { send: action !== "discard", text: action === "edit" ? text : undefined }, (c, body) =>
-          postMessage(slack!, bot.owner, c.channel!, body, c.reply_to),
+          slack
+            ? { status: "sent", result: postMessage(slack, bot.owner, c.channel!, body, c.reply_to) }
+            : runSend(connectors.slack, "mcp__slack__slack_send_message", { channel_id: c.channel, message: body, ...(c.reply_to ? { thread_ts: c.reply_to } : {}) }),
           jobs.push,
           { start: (c) => jobs.start(c.events!, c.input as Brief), schedule_followup: (c) => scheduleFollowup(db, botDir, bot.timezone, broadcast, c.input as Followup) },
         );

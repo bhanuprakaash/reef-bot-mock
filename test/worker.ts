@@ -10,8 +10,8 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { seed } from "./scenarios.ts";
-import { loadBot, localDate, localTime, nextSlot, stamp, zoned } from "../src/bot.ts";
-import { loadGmail, loadSlack, paginateText, readMemory, readSkill, rollDone, saveTidyHashes, scheduleFollowup, tidyChanged } from "../src/tools.ts";
+import { loadBot, localDate, localTime, nextSlot, runSend, sameInput, stamp, zoned } from "../src/bot.ts";
+import { loadGmail, loadSlack, paginateText, readMemory, readSkill, rollDone, saveTidyHashes, scheduleFollowup, slackServer, tidyChanged } from "../src/tools.ts";
 import * as cards from "../src/approvals.ts";
 import { openJobs } from "../src/jobs.ts";
 import { scenarios } from "./scenarios.ts";
@@ -1281,6 +1281,66 @@ const tests: [string, () => Promise<void>][] = [
       const msg = await s.next("card_updated", 1, 5000);
       assert.equal(msg.card.status, "discarded");
       s.kill();
+    },
+  ],
+  [
+    "send: a click on a send card posts once, however it ends, and the bot hears how; a crash after the click gives maybe_sent",
+    async () => {
+      const f = folders();
+      const store = { dir: path.join(f.data, "approvals"), memoryDir: f.memory, sharedDir: f.shared, owner: "Bhanu" };
+      const card = (id: string) => cards.create(store, id, { channel: "C_ENG", text: "Ship it Monday." }).id;
+      let posts = 0;
+      const slow = async (_c: unknown, text: string) => (posts++, await sleep(50), { status: "sent" as const, result: text });
+      const sent = card("s1");
+      const [one, two] = await Promise.all([cards.answer(store, sent, { send: true, text: "Ship it Tuesday." }, slow), cards.answer(store, sent, { send: true }, slow)]);
+      assert.deepEqual([posts, one!.status, one!.final, one!.result, two!.status], [1, "sent", "Ship it Tuesday.", "Ship it Tuesday.", "answered"]);
+      const failed = card("s2");
+      const gone = await cards.answer(store, failed, { send: true }, async () => ({ status: "failed", result: "channel_not_found" }));
+      assert.deepEqual([gone!.status, gone!.result], ["failed", "channel_not_found"]);
+      assert.equal(cards.outcomes(store).lines.split("\n")[1], "[Update: the send to C_ENG didn't go: channel_not_found]");
+      fs.writeFileSync(path.join(store.dir, "s3.json"), JSON.stringify({ ...cards.list(store)[0], id: "s3", status: "answered" }));
+      cards.recover(store);
+      assert.equal(cards.list(store).find((c) => c.id === "s3")!.status, "maybe_sent");
+    },
+  ],
+  [
+    "send: a click in fake mode posts the owner's edited text to the fake Slack and a second click does nothing",
+    async () => {
+      const f = folders();
+      fs.mkdirSync(path.join(f.data, "approvals"), { recursive: true });
+      fs.writeFileSync(path.join(f.data, "approvals", "c3.json"), JSON.stringify({ id: "c3", at: new Date().toISOString(), channel: "eng", text: "x", status: "pending", told: false, surface: "web" }));
+      const s = await start(f);
+      const first = await s.post("/approve", { id: "c3", action: "edit", text: "edited text" });
+      assert.deepEqual([first.status, first.final, JSON.parse(first.result.content[0].text).sent_text], ["sent", "edited text", "edited text"]);
+      assert.deepEqual(await s.post("/approve", { id: "c3", action: "send" }), first);
+      s.kill();
+    },
+  ],
+  [
+    "send run: only the exact input is allowed (same keys and values)",
+    async () => {
+      const input = { channel_id: "C1", message: "hi", thread_ts: "1.2" };
+      assert.equal(sameInput({ thread_ts: "1.2", message: "hi", channel_id: "C1" }, input), true);
+      assert.equal(sameInput({ ...input, channel_id: "C2" }, input), false);
+      assert.equal(sameInput({ ...input, message: "hi!" }, input), false);
+      assert.equal(sameInput({ ...input, reply_broadcast: true }, input), false);
+      assert.equal(sameInput({ channel_id: "C1", message: "hi" }, input), false);
+    },
+  ],
+  [
+    "send run: over the fake Slack it posts exactly the given text and reports sent; a tool the server lacks gives failed and posts nothing",
+    async () => {
+      const slack = loadSlack(path.join(root, "fixtures", "slack.json"));
+      const eng = slack.channels.C_ENG.messages;
+      const before = eng.length;
+      const text = `send run check ${crypto.randomUUID()}`;
+      const sent = await runSend(slackServer(slack, "Bhanu"), "mcp__slack__send_message", { channel: "eng", text });
+      assert.equal(sent.status, "sent", JSON.stringify(sent));
+      assert.deepEqual(eng.slice(before).map((m) => m.text), [text]);
+      const none = await runSend(slackServer(slack, "Bhanu"), "mcp__slack__no_such_tool", { channel: "eng", text });
+      assert.equal(none.status, "failed", JSON.stringify(none));
+      assert.match(String(none.result), /nothing was sent/);
+      assert.equal(eng.length, before + 1, "the refused run posted nothing");
     },
   ],
   [

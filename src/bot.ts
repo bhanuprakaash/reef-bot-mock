@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { findChannel, gmailServer, knownBlock, memoryFiles, memoryPath, memoryServer, progressBlock, progressServer, skillsServer, slackServer, unseen, type Gmail, type Slack } from "./tools.ts";
+import { findChannel, gmailServer, knownBlock, memoryFiles, memoryPath, memoryServer, progressBlock, progressServer, sendServer, skillsServer, slackServer, unseen, type Gmail, type Slack } from "./tools.ts";
 
 export type Bot = {
   name: string;
@@ -122,7 +123,54 @@ export async function discoverConnectors(): Promise<Record<string, any>> {
   }
   throw new Error("Claude Code reported no connectors");
 }
-const needsApproval = new Set(["mcp__slack__send_message"]);
+export type SendOutcome = { status: "sent" | "failed" | "maybe_sent"; result: unknown };
+export const sameInput = isDeepStrictEqual;
+// The owner's click on a send card: one narrow run over the Slack connector's config that may call `tool` once, with
+// exactly `input`. The outcome comes from the stream, never from what the model says.
+export async function runSend(config: any, tool: string, input: Record<string, unknown>): Promise<SendOutcome> {
+  let allowed: string | undefined; // the tool_use id of the one call let through
+  let refused = false;
+  let reply: { text: string; error: boolean } | undefined;
+  const q = query({
+    prompt: `Call the tool ${tool} exactly once with exactly this JSON input, then stop. Call nothing else.\n${JSON.stringify(input)}`,
+    options: {
+      model: "haiku",
+      title: "send",
+      tools: [],
+      settingSources: [],
+      strictMcpConfig: true,
+      mcpServers: { slack: config },
+      cwd: workDir,
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, USER: process.env.USER, ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL },
+      canUseTool: async (name, given, { toolUseID }) => {
+        if (allowed || name !== tool || !sameInput(given, input)) {
+          refused = true;
+          return { behavior: "deny", message: "Refused: only the one call the prompt gives is allowed." };
+        }
+        allowed = toolUseID;
+        return { behavior: "allow", updatedInput: given };
+      },
+    },
+  });
+  try {
+    for await (const m of q) {
+      if (m.type === "user" && Array.isArray(m.message.content))
+        for (const b of m.message.content)
+          if (b.type === "tool_result" && b.tool_use_id === allowed)
+            reply = { text: typeof b.content === "string" ? b.content : (b.content ?? []).map((c: any) => c.text ?? "").join("\n"), error: !!b.is_error };
+      if (reply || (refused && !allowed)) break;
+    }
+  } catch {
+    // The run ended with an error: what the stream showed so far decides.
+  } finally {
+    await q.interrupt().catch(() => {});
+    q.close();
+  }
+  if (reply) return { status: reply.error ? "failed" : "sent", result: reply.text };
+  if (allowed) return { status: "maybe_sent", result: "the send run ended before Slack answered; check Slack" };
+  return { status: "failed", result: "the send run tried a different channel or text, or made no call; nothing was sent" };
+}
+const needsApproval = new Set(["mcp__slack__send_message", "mcp__send__send_message"]);
 // Once a run has read Slack or email, what it starts or schedules may come from someone else's words: these wait for a click.
 const heldAfterReading: Record<string, string> = {
   mcp__jobs__start: "Not started yet. This run has read Slack or email, so a card with this job is waiting for {owner}'s answer, and it starts when they click Start. Don't retry, and don't say it started.",
@@ -234,7 +282,7 @@ export async function runTurn(t: Turn) {
       mcpServers: t.memoryOnly
         ? { memory: memoryServer(dirs, t.memoryMode, t.emit, touched, t.bot.timezone) }
         : {
-            ...(t.slack ? { slack: slackServer(t.slack, t.bot.slackUser) } : {}),
+            ...(t.slack ? { slack: slackServer(t.slack, t.bot.slackUser) } : { send: sendServer() }),
             ...(t.gmail ? { gmail: gmailServer(t.gmail) } : {}),
             ...t.connectors,
             memory: memoryServer(dirs, t.memoryMode, t.emit, touched, t.bot.timezone),

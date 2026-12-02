@@ -167,7 +167,7 @@ async function play(sc: Scenario, n: number) {
       if (!answer) res.unexpected++;
       res.approvals[i].answer = `card, answered after the turn: ${answer ? JSON.stringify(answer) : "unplanned: deny"}`;
       const send = !!answer && answer !== "deny";
-      await cards.answer(store, id, { send, text: typeof answer === "object" ? answer.edit : undefined }, (c, body) => postMessage(slack, bot.owner, c.channel!, body, c.reply_to));
+      await cards.answer(store, id, { send, text: typeof answer === "object" ? answer.edit : undefined }, (c, body) => ({ status: "sent", result: postMessage(slack, bot.owner, c.channel!, body, c.reply_to) }));
     }
     for (const [i, id] of proposed.entries()) {
       const answer = memoryPlan.shift();

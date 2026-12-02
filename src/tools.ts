@@ -144,19 +144,26 @@ export function slackServer(slack: Slack, owner: string) {
         );
         return text(found.length ? found : "no messages match");
       }),
-      tool(
-        "send_message",
-        "Post a message as the owner, when they ask you to send it. It shows them an approval card and returns \"not sent yet\": the message goes out when they click Send, after your turn. Don't retry, and don't say it was sent.",
-        {
-          channel: z.string(),
-          text: z.string(),
-          reply_to: z.string().optional().describe("ts of the message to reply to in a thread"),
-        },
-        async ({ channel, text: body, reply_to }) => postMessage(slack, owner, channel, body, reply_to),
-      ),
+      sendMessage(async ({ channel, text: body, reply_to }) => postMessage(slack, owner, channel, body, reply_to)),
     ],
   });
 }
+
+const sendMessage = (run: (input: { channel: string; text: string; reply_to?: string }) => Promise<ReturnType<typeof text>>) =>
+  tool(
+    "send_message",
+    "Post a message as the owner, when they ask you to send it. It shows them an approval card and returns \"not sent yet\": the message goes out when they click Send, after your turn. Don't retry, and don't say it was sent.",
+    {
+      channel: z.string(),
+      text: z.string(),
+      reply_to: z.string().optional().describe("ts of the message to reply to in a thread"),
+    },
+    run,
+  );
+
+// A real run's send: the connector's own send tool is hidden, and canUseTool turns this one into a card, so it never runs.
+export const sendServer = () =>
+  createSdkMcpServer({ name: "send", alwaysLoad: true, tools: [sendMessage(async () => fail("Not sent: this is only ever a card the owner approves."))] });
 
 export function gmailServer(gmail: Gmail) {
   const link = (id: string) => `https://fake.mail/#inbox/${id}`;

@@ -3,6 +3,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { SendOutcome } from "./bot.ts";
 import { dropSentDraft, locked, matchingDrafts, memoryPath, progressFile, writeMemory } from "./tools.ts";
 
 export type Status = "pending" | "answered" | "sent" | "applied" | "pushed" | "started" | "scheduled" | "failed" | "discarded" | "stale" | "replaced" | "maybe_sent";
@@ -30,7 +31,7 @@ export type Card = {
   surface: string; // where it was shown; any open surface can answer it
 };
 export type Store = { dir: string; memoryDir: string; sharedDir: string; owner: string };
-export type Post = (card: Card, text: string) => unknown;
+export type Post = (card: Card, text: string) => SendOutcome | Promise<SendOutcome>;
 // What the click on a push card runs: why the card can't be pushed any more (nothing then), and the push.
 export type Push = { stale: (card: Card) => string | undefined; run: (card: Card) => Promise<string> };
 // What the click on a start or follow-up card runs: the tool's own action on the stored input, its result an MCP one.
@@ -108,7 +109,7 @@ const clickMemory: Click = (s, card, a) => {
   });
 };
 
-const clickSend: Click = (s, card, a, { post }) => {
+const clickSend: Click = async (s, card, a, { post }) => {
   const draftPath = card.draft && progressFile(s.memoryDir, card.draft.id);
   if (card.draft && hash(draftPath!) !== card.draft.hash) card = { ...card, status: "stale", told: false };
   else if (!a.send) {
@@ -116,11 +117,11 @@ const clickSend: Click = (s, card, a, { post }) => {
     card = { ...card, status: "discarded", told: false };
   } else {
     const final = a.text ?? card.text;
-    // On disk before the post: a crash in between must never send twice.
+    // On disk before the post, with no await first: a crash or a second click in between must never send twice.
     write(s, { ...card, status: "answered", final });
-    const result = post(card, final);
-    card = { ...card, status: "sent", final, result, told: false };
-    dropSentDraft(s.memoryDir, card.text);
+    const { status, result } = await post(card, final);
+    card = { ...card, status, final, result, told: false };
+    if (status === "sent") dropSentDraft(s.memoryDir, card.text);
   }
   write(s, card);
   return card;
@@ -244,10 +245,11 @@ const outcome = (s: Store, c: Card) =>
     sent: c.final !== c.text
       ? `${s.owner} edited and sent your message to ${c.channel}: "${c.final}"`
       : `${s.owner} sent your message to ${c.channel}: "${c.text}"`,
+    failed: `the send to ${c.channel} didn't go: ${c.result}`,
     discarded: `${s.owner} discarded the message to ${c.channel}`,
     stale: `the card for ${c.channel} was stale (its draft changed), nothing sent`,
     replaced: `the card for ${c.channel} was replaced by a newer one`,
-    maybe_sent: `the send to ${c.channel} may have gone out before a restart; check Slack`,
+    maybe_sent: `the send to ${c.channel} may have gone out; check Slack`,
   })[c.status as "sent"];
 
 // What the bot hasn't heard yet, as lines to put before the next message, and the cards they came from.
