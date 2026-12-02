@@ -26,6 +26,28 @@ const text = (value: unknown) => ({
 });
 const fail = (message: string) => ({ ...text(message), isError: true });
 
+// One page of a long text, cut on a line end (a line longer than a page is cut at maxChars). The cursor is a
+// character offset as a string.
+export function paginateText(text: string, cursor?: string, maxChars = 16_000) {
+  const start = cursor === undefined ? 0 : /^\d+$/.test(cursor) ? Number(cursor) : -1;
+  if (start < 0 || start > text.length || (start > 0 && start === text.length)) return { error: `bad cursor "${cursor}": use the next_cursor of the last page` };
+  let end = Math.min(text.length, start + maxChars);
+  const lineEnd = text.lastIndexOf("\n", end - 1) + 1;
+  if (end < text.length && lineEnd > start) end = lineEnd;
+  return { content: text.slice(start, end), has_more: end < text.length, next_cursor: end < text.length ? String(end) : undefined, total_chars: text.length };
+}
+
+// A tool result that is one page of `body`; a body that fits one page is returned as it is. The paging line is
+// plain text after the content, not a JSON envelope: that would re-escape the links in it.
+const paged = (body: string, cursor?: string) => {
+  const page = paginateText(body, cursor);
+  if ("error" in page) return fail(page.error);
+  if (page.content === body) return text(body);
+  const { content, ...paging } = page;
+  return text(`${content}${content.endsWith("\n") ? "" : "\n"}${page.has_more ? "More follows: call this tool again with `cursor` set to next_cursor to read the rest.\n" : ""}paging: ${JSON.stringify(paging)}`);
+};
+const cursorParam = z.string().optional().describe("next_cursor from the previous page, to read the rest");
+
 // Timestamps move forward by whole weeks so a snapshot stays recent and weekdays stay true.
 const weeksSince = (anchor: string) => {
   const week = 7 * 86400000;
@@ -98,8 +120,8 @@ export function slackServer(slack: Slack, owner: string) {
       tool(
         "read_channel",
         "Read messages in a channel or DM, oldest first. `since` is an ISO date or datetime.",
-        { channel: z.string().describe("channel id or name, e.g. eng"), since: z.string().optional() },
-        async ({ channel, since }) => {
+        { channel: z.string().describe("channel id or name, e.g. eng"), since: z.string().optional(), cursor: cursorParam },
+        async ({ channel, since, cursor }) => {
           if (slack.fault) return down("Slack", slack.fault);
           if (since && Number.isNaN(sinceMs(since))) return fail(`can't read since "${since}": use an ISO date or datetime`);
           const hit = find(channel);
@@ -107,7 +129,9 @@ export function slackServer(slack: Slack, owner: string) {
           if (!hit) return fail(`execution_failed: channel_not_found: ${channel}`);
           const [id, c] = hit;
           if (c.private) return fail(`execution_failed: not_in_channel: ${c.name} is private and you're not a member`);
-          return text(c.messages.filter((m) => after(m.ts, since)).map((m) => show(id, m)));
+          // One message per line, so a page cut on a line end never splits one.
+          const lines = c.messages.filter((m) => after(m.ts, since)).map((m) => JSON.stringify(show(id, m)));
+          return paged(lines.length ? lines.join("\n") : "[]", cursor);
         },
       ),
       tool("search", "Search all readable messages for a word or phrase.", { query: z.string() }, async ({ query }) => {
@@ -269,20 +293,20 @@ export function memoryServer(dirs: Dirs, mode: string, emit: Emit, touched: Set<
     tool(
       "read_memory",
       "Read a memory file listed in the index. With `query`, you get only its lines that contain it (any case) and the file's first line: for one person or topic in a big file.",
-      { file: fileName, query: z.string().optional().describe("e.g. a name: Tomas") },
-      async ({ file, query }) => readMemory(dirs, file, query),
+      { file: fileName, query: z.string().optional().describe("e.g. a name: Tomas"), cursor: cursorParam },
+      async ({ file, query, cursor }) => readMemory(dirs, file, query, cursor),
     ),
   );
   return createSdkMcpServer({ name: "memory", alwaysLoad: true, tools });
 }
 
-export function readMemory(d: Dirs, file: string, query?: string) {
+export function readMemory(d: Dirs, file: string, query?: string, cursor?: string) {
   const p = memoryPath(d, file);
   if (!fs.existsSync(p)) return fail(`no memory file ${memoryName(file)}`);
   const body = fs.readFileSync(p, "utf8");
-  if (!query) return text(body);
+  if (!query) return paged(body, cursor);
   const [head, ...lines] = body.trimEnd().split("\n");
-  return text([head, ...lines.filter((l) => l.toLowerCase().includes(query.toLowerCase()))].join("\n"));
+  return paged([head, ...lines.filter((l) => l.toLowerCase().includes(query.toLowerCase()))].join("\n"), cursor);
 }
 
 // done.md keeps the last 30 days; an older line moves to done/YYYY-MM.md by its date. Rolling, not by
@@ -399,8 +423,8 @@ export function progressServer(dir: string, emit: Emit, touched: Set<string>) {
       tool(
         "read_progress",
         "Read an unfinished item listed in <progress>. Read a draft before sending it, and send its text as it is.",
-        { id: z.string() },
-        async ({ id }) => (fs.existsSync(progressFile(dir, id)) ? text(fs.readFileSync(progressFile(dir, id), "utf8")) : fail(`no item ${id}`)),
+        { id: z.string(), cursor: cursorParam },
+        async ({ id, cursor }) => (fs.existsSync(progressFile(dir, id)) ? paged(fs.readFileSync(progressFile(dir, id), "utf8"), cursor) : fail(`no item ${id}`)),
       ),
       tool(
         "drop_progress",

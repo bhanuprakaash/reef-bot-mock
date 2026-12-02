@@ -11,7 +11,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { seed } from "./scenarios.ts";
 import { loadBot, localDate, localTime, nextSlot, stamp, zoned } from "../src/bot.ts";
-import { loadGmail, loadSlack, readMemory, rollDone, saveTidyHashes, tidyChanged } from "../src/tools.ts";
+import { loadGmail, loadSlack, paginateText, readMemory, rollDone, saveTidyHashes, tidyChanged } from "../src/tools.ts";
 import * as cards from "../src/approvals.ts";
 import { scenarios } from "./scenarios.ts";
 import { tidyHeldout } from "./tidy-heldout.ts";
@@ -458,6 +458,81 @@ const tests: [string, () => Promise<void>][] = [
       const header = "# People: who's who and how to reach them";
       assert.equal(readMemory(dirs, "people.md", "tomas").content[0].text, `${header}\n${people.split("\n").find((l) => /Tomas Reyes/.test(l))}`);
       assert.equal(readMemory(dirs, "people.md", "Ravi").content[0].text, header);
+    },
+  ],
+  [
+    "paging: an oversized read_memory is read to the end in pages of at most 16,000 characters, cut on line ends",
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-paging-"));
+      temps.push(dir);
+      const dirs = { shared: dir, bot: dir };
+      const body = Array.from({ length: 600 }, (_, i) => `- 2026-11-${String((i % 28) + 1).padStart(2, "0")}: note ${i}, ${"x".repeat(60)}`).join("\n") + "\n";
+      assert.ok(body.length > 40_000);
+      fs.writeFileSync(path.join(dir, "big.md"), body);
+      let joined = "";
+      let cursor: string | undefined;
+      let last: any;
+      for (let n = 0; n < 10; n++) {
+        const t: string = readMemory(dirs, "big.md", undefined, cursor).content[0].text;
+        const at = t.lastIndexOf("paging: ");
+        last = JSON.parse(t.slice(at + 8));
+        const content = t.slice(0, at).replace(/More follows:[^\n]*\n$/, "");
+        assert.ok(content.length <= 16_000, `page of ${content.length}`);
+        assert.equal(last.total_chars, body.length);
+        joined += content;
+        if (!last.has_more) break;
+        assert.ok(content.endsWith("\n"), "a page that is not the last ends on a line end");
+        cursor = last.next_cursor;
+      }
+      assert.equal(last.has_more, false);
+      assert.equal(last.next_cursor, undefined);
+      assert.equal(joined, body);
+      assert.equal(readMemory(dirs, "people.md").content[0].text.includes("paging:"), false, "a missing file is not paged");
+      for (const bad of ["abc", "-1", "1.5", String(body.length + 1), String(body.length)]) assert.equal(readMemory(dirs, "big.md", undefined, bad).isError, true, `cursor ${bad}`);
+      // One line longer than a page is cut at the page size, never returned empty.
+      const long = `${"a".repeat(25)}\nb`;
+      assert.equal((paginateText(long, undefined, 10) as any).content, "a".repeat(10));
+      assert.equal((paginateText(long, "20", 10) as any).content, `${"a".repeat(5)}\nb`);
+    },
+  ],
+  [
+    "paging: a 250-message read_channel (66k characters) is read to the end in pages, not refused",
+    async () => {
+      const f = folders();
+      const last = "Final handoff code for the audit: kestrel-4417-lantern.";
+      const users = ["U_RAVI", "U_PRIYA", "U_SAMK", "U_LENA"];
+      const file = fixtureWith(
+        f,
+        "slack",
+        (x, ts) => {
+          const messages = Array.from({ length: 250 }, (_, i) => ({
+            ts: new Date(Date.parse(`${ts}Z`) - (249 - i) * 60_000).toISOString().slice(0, 16),
+            user: users[i % users.length],
+            text: i === 249 ? last : `Audit entry ${i}: checked the nightly export for batch ${i * 7}, found nothing unusual; details in https://docs.example/audit/${i}. ${"Routine step logged. ".repeat(4)}`,
+          }));
+          x.channels.C_AUDIT = { name: "audit-log", messages };
+        },
+        60_000,
+      );
+      const s = await start(f, { SLACK_FIXTURE: file });
+      await s.post("/chat", { id: "p1", text: "Read every message in #audit-log and tell me the last message's text exactly." });
+      const { reply } = await s.next("commit");
+      s.kill();
+      const log = runs(f)[0].log;
+      const blocks = log.flatMap((m: any) => (Array.isArray(m.message?.content) ? m.message.content : []));
+      const reads = blocks.filter((b: any) => b.type === "tool_use" && /read_channel$/.test(b.name) && /C_AUDIT|audit-log/.test(b.input.channel)).map((b: any) => b.id);
+      const results: string[] = blocks
+        .filter((b: any) => b.type === "tool_result" && reads.includes(b.tool_use_id))
+        .map((b: any) => (typeof b.content === "string" ? b.content : b.content.map((c: any) => c.text ?? "").join("")));
+      const total = Number(results[0].match(/"total_chars":(\d+)/)?.[1]);
+      console.log(`  total_chars: ${total}; read_channel calls: ${reads.length}`);
+      assert.ok(total >= 66_000, `total_chars ${total}`);
+      assert.ok(reads.length >= 2, `${reads.length} read_channel calls`);
+      assert.match(results[0], /"has_more":true/);
+      assert.doesNotMatch(results.at(-1)!, /"has_more":true/);
+      assert.match(results.at(-1)!, /"has_more":false/);
+      for (const r of toolResults(log)) assert.doesNotMatch(r, /exceeds|too large|saved to/i);
+      assert.match(reply, /kestrel-4417-lantern/);
     },
   ],
   [
