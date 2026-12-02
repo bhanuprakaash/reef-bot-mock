@@ -1,11 +1,13 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
 import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
+import * as cards from "./approvals.ts";
 import { cursorParam, fail, paged, text } from "./tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
@@ -37,13 +39,22 @@ type Brief = z.infer<z.ZodObject<typeof briefShape>>;
 
 type Job = {
   id: string; start_key: string; brief: string; repo: string; state: string; session_id: string | null; worktree: string; branch: string; base: string;
-  run_no: number; usd: number; last_activity: string | null; report: string | null; error: string | null; verdict: string | null; checks: string | null; verifier: string | null; created_at: number; updated_at: number; last_event_at: number;
+  run_no: number; usd: number; last_activity: string | null; report: string | null; error: string | null; verdict: string | null; checks: string | null; verifier: string | null; remote_url: string | null; created_at: number; updated_at: number; last_event_at: number;
 };
 
 const reportRule =
   "Commit your work on the current branch; never push (the owner pushes after review). End your final message with a report under exactly these headings: ## Status (one of: success, partial, blocked), ## What I did, ## Verification, ## Notes. If you need the owner's answer to go on, set Status to blocked and put the question under Notes.";
 const restarted = `The server restarted while you were working. Continue where you left off. ${reportRule}`;
 
+const execAsync = promisify(execFile);
+const sh = async (cmd: string, args: string[]) => {
+  try {
+    return (await execAsync(cmd, args, { encoding: "utf8", env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, timeout: 120_000 })).stdout;
+  } catch (e: any) {
+    throw new Error(String(e.stderr || e.message).trim());
+  }
+};
+const githubRepo = (url: string) => url.match(/^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([^/]+\/[^/]+?)(?:\.git)?\/?$/)?.[1];
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "pipe"] });
 const gitError = (e: any) => String(e.stderr || e.message).trim();
 const short = (s: unknown, n: number) => String(s).replace(/\s+/g, " ").slice(0, n);
@@ -61,9 +72,10 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
     CREATE TABLE IF NOT EXISTS jobs (
       id TEXT PRIMARY KEY, start_key TEXT UNIQUE NOT NULL, brief TEXT NOT NULL, repo TEXT NOT NULL, state TEXT NOT NULL, session_id TEXT,
       worktree TEXT NOT NULL, branch TEXT NOT NULL, base TEXT NOT NULL, run_no INTEGER NOT NULL DEFAULT 1, usd REAL NOT NULL DEFAULT 0,
-      last_activity TEXT, report TEXT, error TEXT, verdict TEXT, checks TEXT, verifier TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_event_at INTEGER NOT NULL
+      last_activity TEXT, report TEXT, error TEXT, verdict TEXT, checks TEXT, verifier TEXT, remote_url TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_event_at INTEGER NOT NULL
     );
   `);
+  if (!(db.prepare("PRAGMA table_info(jobs)").all() as { name: string }[]).some((c) => c.name === "remote_url")) db.exec("ALTER TABLE jobs ADD COLUMN remote_url TEXT");
   fs.mkdirSync(path.join(dataDir, "jobs"), { recursive: true });
   const logFile = (id: string) => path.join(dataDir, "jobs", `${id}.log`);
   const get = (id: string) => db.prepare("SELECT * FROM jobs WHERE id = ?").get(id) as Job | undefined;
@@ -72,6 +84,7 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
     db.prepare(`UPDATE jobs SET ${Object.keys(cols).map((k) => `${k} = ?`).join(", ")}, updated_at = ? WHERE id = ?`).run(...(Object.values(cols) as any[]), Date.now(), id);
   const log = (id: string, line: string) => fs.appendFileSync(logFile(id), `${new Date().toISOString().slice(11, 19)} ${line}\n`);
   const aborts = new Map<string, Run>();
+  const cardStore = { dir: path.join(dataDir, "approvals") };
 
   const prompt = (j: Job) => {
     const b: Brief = JSON.parse(j.brief);
@@ -129,14 +142,12 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
     };
   };
 
-  // The files the job changed (committed since its base, uncommitted, untracked) that sit in or under a forbidden path.
+  // Our git never runs inside a job's worktree or checkout: the job can point its .git (or its gitdir's commondir) at a
+  // config of its own, and core.fsmonitor would then run its command outside the sandbox. Only the owner repo and refs.
+  // The files the job committed since its base that sit in or under a forbidden path; uncommitted ones are never pushed.
   function touched(j: Job, forbidden: string[] = []) {
     if (!forbidden.length) return [];
-    const files = [
-      git(j.worktree, "diff", "--name-only", "--no-renames", "-z", `${j.base}...${j.branch}`),
-      git(j.worktree, "diff", "--name-only", "--no-renames", "-z", "HEAD"),
-      git(j.worktree, "ls-files", "--others", "--exclude-standard", "-z"),
-    ].flatMap((out) => out.split("\0"));
+    const files = git(j.repo, "diff", "--name-only", "--no-renames", "-z", `${j.base}...refs/heads/${j.branch}`).split("\0");
     const entries = forbidden.map((e) => e.replace(/^\.\//, "").replace(/\/+$/, ""));
     return [...new Set(files)].filter((f) => f && entries.some((e) => f === e || f.startsWith(`${e}/`) || path.matchesGlob(f, e)));
   }
@@ -148,11 +159,12 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
     let verdict = "blocked";
     let summary: string;
     let usd = 0;
+    let sha: string | undefined;
     if (!coding.verifierModel || coding.verifierModel === coding.model)
       return { verdict, checks, usd, summary: `Not verified: verifierModel in coding.json is ${coding.verifierModel ? `the same as model (${coding.model})` : "missing"}; the verifier must run on a different model.` };
     const dir = path.join(dataDir, "verify", `${j.id}-${j.run_no}`);
     try {
-      const sha = git(j.repo, "rev-parse", j.branch).trim();
+      sha = git(j.repo, "rev-parse", `refs/heads/${j.branch}`).trim();
       fs.rmSync(dir, { recursive: true, force: true });
       git(j.repo, "worktree", "prune");
       git(j.repo, "worktree", "add", "--detach", dir, sha);
@@ -206,7 +218,7 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
         verdict = "blocked";
         summary += `\nCheck never ran: ${unrun.join("; ")}`;
       } else if (verdict === "pass" && Object.values(checks).some((c) => c !== 0)) verdict = "fail";
-      if (git(j.repo, "rev-parse", j.branch).trim() !== sha) {
+      if (git(j.repo, "rev-parse", `refs/heads/${j.branch}`).trim() !== sha) {
         verdict = "blocked";
         summary += "\nThe job's branch moved during verification.";
       }
@@ -221,7 +233,7 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
         git(j.repo, "worktree", "prune");
       }
     }
-    return { verdict, checks, summary, usd };
+    return { verdict, checks, summary, usd, sha };
   }
 
   function launch(j: Job, words: string, resume?: string) {
@@ -345,6 +357,8 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
       state, error, report, usd: now.usd + (verified?.usd ?? 0),
       verdict: kept?.verdict ?? null, checks: kept ? JSON.stringify(kept.checks) : null, verifier: kept?.summary ?? null,
     });
+    if (state === "done" && kept?.sha && get(j.id)!.remote_url)
+      cards.proposePush(cardStore, `push-${j.id}-${now.run_no}`, { job: j.id, branch: j.branch, sha: kept.sha, verdict: kept.verdict, text: brief.goal });
     if (state !== "stopped") onEnd({ id: j.id, state, run_no: now.run_no });
   }
 
@@ -390,8 +404,13 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
         return fail(`can't make a worktree in ${repo}: ${gitError(e)}`);
       }
       const now = Date.now();
-      db.prepare("INSERT INTO jobs (id, start_key, brief, repo, state, worktree, branch, base, created_at, updated_at, last_event_at) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)").run(
-        id, key, JSON.stringify({ ...brief, repo }), repo, worktree, `reef/${id}`, base, now, now, now,
+      // Taken now, before the job runs: the click pushes to this address, whatever the job's git config says by then.
+      let remote: string | null = null;
+      try {
+        remote = git(repo, "remote", "get-url", "--push", "origin").trim() || null;
+      } catch {}
+      db.prepare("INSERT INTO jobs (id, start_key, brief, repo, state, worktree, branch, base, remote_url, created_at, updated_at, last_event_at) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)").run(
+        id, key, JSON.stringify({ ...brief, repo }), repo, worktree, `reef/${id}`, base, remote, now, now, now,
       );
       pump();
       return text(`Job ${id} is ${get(id)!.state}${get(id)!.state === "queued" ? ` (${maxRunning} jobs are already running; it starts when one ends)` : ""}. It works in its own branch ${`reef/${id}`} and never pushes. Read its progress with jobs.`);
@@ -407,6 +426,7 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
       if (!j.session_id) return fail(`Job ${id} has no session to continue.`);
       if (running() >= maxRunning) return fail(`${maxRunning} jobs are already running; try again when one ends.`);
       update(id, { run_no: j.run_no + 1 });
+      cards.voidPush(cardStore, id);
       launch(j, `${words}\n\n${reportRule}`, j.session_id);
       return text(`Job ${id} is running again (run ${j.run_no + 1}) with your message.`);
     },
@@ -429,18 +449,50 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
       return text(rows.length ? rows.map((j) => `- ${j.id} ${j.state}: ${short(JSON.parse(j.brief).goal, 80)} (${age(Date.now() - j.created_at)} ago)`).join("\n") : "no jobs");
     },
 
+    // What the owner's click on a push card runs. Nothing is looked up again here: the commit and the address were
+    // fixed when the job's verifier ran and when it started, so the job's later writes to git can't change them.
+    push: {
+      stale(card: cards.Card) {
+        const j = get(card.job!);
+        if (!j || j.state !== "done") return `the job is ${j?.state ?? "gone"}, not done`;
+        let tip = "";
+        try {
+          tip = git(j.repo, "rev-parse", "--verify", `refs/heads/${j.branch}`).trim();
+        } catch {}
+        if (tip !== card.sha) return `${j.branch} moved after the verifier checked ${card.sha!.slice(0, 12)}`;
+      },
+      async run(card: cards.Card) {
+        const j = get(card.job!)!;
+        const url = j.remote_url!;
+        await sh("git", ["-C", j.repo, "-c", "core.hooksPath=/dev/null", "push", url, `${card.sha}:refs/heads/${j.branch}`]);
+        const slug = githubRepo(url);
+        if (!slug) return "pushed, no PR (the remote isn't GitHub)";
+        try {
+          const b: Brief = JSON.parse(j.brief);
+          const heads = b.ref ? await sh("git", ["-C", j.repo, "ls-remote", "--heads", url, `refs/heads/${b.ref}`]) : "";
+          const base = b.ref && heads.includes(`\trefs/heads/${b.ref}\n`) ? b.ref : (await sh("git", ["-C", j.repo, "ls-remote", "--symref", url, "HEAD"])).match(/^ref: refs\/heads\/(\S+)\tHEAD$/m)![1];
+          const checks = Object.entries(JSON.parse(j.checks ?? "{}")).map(([cmd, c]) => `- ${cmd}: ${c === null ? "never ran" : `exit ${c}`}`);
+          const body = [`Goal: ${b.goal}`, `Verifier verdict: ${card.verdict}`, checks.length ? `Checks:\n${checks.join("\n")}` : ""].filter(Boolean).join("\n\n");
+          const pr = (await sh("gh", ["pr", "create", "--repo", slug, `--head=${j.branch}`, `--base=${base}`, `--title=${short(b.goal, 70)}`, `--body=${body}`])).trim();
+          return `pushed, PR ${pr}`;
+        } catch (e: any) {
+          return `pushed, PR not opened: ${e.message}`;
+        }
+      },
+    },
+
     show(id: string, part?: "diff" | "log", cursor?: string) {
       const j = get(id);
       if (!j) return fail(`no job ${id}`);
       if (part === "log") return fs.existsSync(logFile(id)) ? paged(fs.readFileSync(logFile(id), "utf8"), cursor) : text("the job has no log yet");
       if (part === "diff")
         try {
-          const uncommitted = git(j.worktree, "status", "--short").trim();
-          return paged([git(j.worktree, "diff", `${j.base}...${j.branch}`), uncommitted && `Uncommitted:\n${uncommitted}`].filter(Boolean).join("\n") || "no changes yet", cursor);
+          return paged(git(j.repo, "diff", `${j.base}...refs/heads/${j.branch}`) || "no committed changes yet", cursor);
         } catch (e) {
           return fail(`can't read the diff: ${gitError(e)}`);
         }
       const ago = (ms: number) => `${age(Date.now() - ms)} ago`;
+      const push = cards.list(cardStore).filter((c) => c.kind === "push" && c.job === id).at(-1);
       return text(
         [
           `${j.id}: ${j.state} (run ${j.run_no})`,
@@ -453,6 +505,7 @@ export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
           j.verdict ? `verdict: ${j.verdict}` : "",
           j.checks ? `checks:\n${Object.entries(JSON.parse(j.checks)).map(([cmd, c]) => `- ${cmd}: ${c === null ? "never ran" : `exit ${c}`}`).join("\n")}` : "",
           j.verifier ? `verifier:\n${j.verifier}` : "",
+          push ? `push card: ${push.status}${push.status === "pending" ? " (the owner decides in the chat; you can't push)" : push.result ? `: ${push.result}` : ""}` : "",
           "Report to the owner only what this shows; don't claim more than the report and state say.",
         ].filter(Boolean).join("\n"),
       );
@@ -476,7 +529,7 @@ export function jobsServer(jobs: Jobs, ownerEvents: number[]) {
       ),
       tool(
         "jobs",
-        "With no id: one line per coding job. With an id: its state, times, cost, last activity, report and the verifier's verdict. `part: \"diff\"` is what it changed, `part: \"log\"` its tool calls; both come in pages.",
+        "With no id: one line per coding job. With an id: its state, times, cost, last activity, report, the verifier's verdict and the state of its push card (our code makes it when the job is done; only the owner pushes). `part: \"diff\"` is what it committed, `part: \"log\"` its tool calls; both come in pages.",
         { id: z.string().optional(), part: z.enum(["diff", "log"]).optional(), cursor: cursorParam },
         async ({ id, part, cursor }) => (id ? jobs.show(id, part, cursor) : jobs.list()),
       ),

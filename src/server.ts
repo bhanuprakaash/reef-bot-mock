@@ -89,6 +89,7 @@ const jobs = openJobs(dataDir, ({ id, state, run_no }) => {
   db.prepare("INSERT OR IGNORE INTO events (source, source_id, payload, status, attempts, created_at, updated_at) VALUES ('job', ?, ?, 'pending', 0, ?, ?)").run(
     `${id}:${run_no}`, JSON.stringify({ job: id, state, run_no }), now, now,
   );
+  for (const c of cards.list(store)) if (c.kind === "push" && c.job === id && c.status === "pending") broadcast({ type: "approval", id: c.id, tool: "push", input: c });
   work().catch(console.error);
 });
 jobs.recover();
@@ -576,6 +577,7 @@ http
       try {
         card = await cards.answer(store, id, { send: action !== "discard", text: action === "edit" ? text : undefined }, (c, body) =>
           postMessage(slack!, bot.owner, c.channel!, body, c.reply_to),
+          jobs.push,
         );
       } catch (err) {
         return json(res, { error: err instanceof Error ? err.message : String(err) }, 503); // memory busy: try again
