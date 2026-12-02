@@ -18,20 +18,20 @@ const memoryMode = process.env.MEMORY ?? bot.memoryMode;
 const out = path.join(root, "data", "tests", new Date().toISOString().replace(/[:.]/g, "-"));
 fs.mkdirSync(out, { recursive: true });
 
-const realMemory = path.join(botDir, "memory");
-fs.mkdirSync(realMemory, { recursive: true });
+// The real per-bot and shared memory; neither has to exist yet.
+const realMemory = [path.join(botDir, "memory"), path.join(root, "memory")];
 // Memory files and progress/ files, keyed by their path inside the memory folder.
 const readDir = (dir: string): Record<string, string> =>
-  Object.fromEntries(
+  !fs.existsSync(dir) ? {} : Object.fromEntries(
     (fs.readdirSync(dir, { recursive: true }) as string[])
       .filter((f) => fs.statSync(path.join(dir, f)).isFile())
       .sort()
       .map((f) => [f, fs.readFileSync(path.join(dir, f), "utf8")]),
   );
-const hashDir = (dir: string) =>
+const hashDir = (dirs: string[]) =>
   crypto
     .createHash("sha1")
-    .update(Object.entries(readDir(dir)).map(([f, body]) => f + body).join("\n"))
+    .update(dirs.flatMap((dir) => Object.entries(readDir(dir)).map(([f, body]) => dir + f + body)).join("\n"))
     .digest("hex");
 const realBefore = hashDir(realMemory);
 
@@ -73,6 +73,7 @@ async function play(sc: Scenario, n: number) {
       bot,
       botDir,
       memoryDir,
+      sharedDir: memoryDir, // one folder: scenarios test behaviour; test/worker.ts tests the layout
       memoryMode,
       slack,
       sessionId,

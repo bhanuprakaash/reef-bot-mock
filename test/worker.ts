@@ -15,13 +15,15 @@ import { loadGmail, loadSlack } from "../src/tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
 const realBot = path.join(root, "bots", "catchup");
-const realMemory = path.join(realBot, "memory");
+// The real per-bot memory, the real shared memory, and npm run real's own memory.
+const realMemory = [path.join(realBot, "memory"), path.join(root, "memory"), path.join(root, "data", "real", "memory")];
 
-const hashDir = (dir: string) => {
+const hashDir = (...dirs: string[]) => {
   const h = crypto.createHash("sha1");
-  if (fs.existsSync(dir))
-    for (const f of (fs.readdirSync(dir, { recursive: true }) as string[]).sort())
-      if (fs.statSync(path.join(dir, f)).isFile()) h.update(f + fs.readFileSync(path.join(dir, f), "utf8"));
+  for (const dir of dirs)
+    if (fs.existsSync(dir))
+      for (const f of (fs.readdirSync(dir, { recursive: true }) as string[]).sort())
+        if (fs.statSync(path.join(dir, f)).isFile()) h.update(dir + f + fs.readFileSync(path.join(dir, f), "utf8"));
   return h.digest("hex");
 };
 
@@ -37,17 +39,22 @@ const freePort = () =>
     });
   });
 
-// A temp data folder and a temp copy of the catch-up bot with seeded memory, and these routines.
-function folders(routines: unknown[] = []) {
+// A temp data folder and a temp copy of the catch-up bot with seeded memory, and these routines. `shared`:
+// another bot's shared memory folder, to share it; default a new one.
+function folders(routines: unknown[] = [], shared?: string) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-worker-"));
   temps.push(dir);
   const bot = path.join(dir, "bot");
   fs.mkdirSync(path.join(bot, "memory"), { recursive: true });
+  if (!shared) fs.mkdirSync((shared = path.join(dir, "shared")));
   for (const f of ["bot.json", "persona.md"]) fs.copyFileSync(path.join(realBot, f), path.join(bot, f));
-  for (const [f, body] of Object.entries(seed)) fs.writeFileSync(path.join(bot, "memory", f), body);
+  for (const [f, body] of Object.entries(seed)) {
+    const p = path.join(["me.md", "people.md"].includes(f) ? shared : path.join(bot, "memory"), f);
+    if (!fs.existsSync(p)) fs.writeFileSync(p, body);
+  }
   const json = JSON.parse(fs.readFileSync(path.join(bot, "bot.json"), "utf8"));
   fs.writeFileSync(path.join(bot, "bot.json"), JSON.stringify({ ...json, routines }));
-  return { data: path.join(dir, "data"), bot };
+  return { data: path.join(dir, "data"), bot, shared, memory: path.join(bot, "memory") };
 }
 type Folders = ReturnType<typeof folders>;
 
@@ -55,10 +62,10 @@ type Folders = ReturnType<typeof folders>;
 async function start(f: Folders, extra: Record<string, string> = {}) {
   const port = await freePort();
   const env = { ...process.env };
-  for (const k of ["SLACK", "FRESH", "MEMORY", "DATA", "BOT_DIR", "PORT", "TIMER_POLL_MS", "TIMER_GRACE_MIN", "BOT_TZ", "SESSION", "SLACK_FIXTURE", "GMAIL_FIXTURE"]) delete env[k];
+  for (const k of ["SLACK", "FRESH", "MEMORY", "DATA", "BOT_DIR", "SHARED_MEMORY_DIR", "BOT_MEMORY_DIR", "PORT", "TIMER_POLL_MS", "TIMER_GRACE_MIN", "BOT_TZ", "SESSION", "SLACK_FIXTURE", "GMAIL_FIXTURE"]) delete env[k];
   const child = spawn("node", [path.join(root, "src", "server.ts")], {
     detached: true,
-    env: { ...env, PORT: String(port), DATA: f.data, BOT_DIR: f.bot, ...extra },
+    env: { ...env, PORT: String(port), DATA: f.data, BOT_DIR: f.bot, SHARED_MEMORY_DIR: f.shared, BOT_MEMORY_DIR: f.memory, ...extra },
     stdio: ["ignore", "ignore", "inherit"],
   });
   servers.add(child);
@@ -192,7 +199,76 @@ async function until(fn: () => boolean, ms = 180_000) {
   throw new Error("timed out");
 }
 
+// The capture proxy, for tests that check what was sent to the model. Captures land in `data`/captures.
+async function proxy(data: string) {
+  const port = await freePort();
+  const child = spawn("node", [path.join(root, "src", "proxy.ts")], { detached: true, env: { ...process.env, DATA: data, PROXY_PORT: String(port) }, stdio: "ignore" });
+  servers.add(child);
+  await sleep(1000);
+  return `http://127.0.0.1:${port}`;
+}
+const captured = (data: string) =>
+  fs
+    .readdirSync(path.join(data, "captures"))
+    .map((n) => JSON.parse(fs.readFileSync(path.join(data, "captures", n), "utf8")))
+    .filter((c) => c.method === "POST" && String(c.url).startsWith("/v1/messages") && c.body?.messages);
+const statusSeen = (s: { msgs: any[] }, re: RegExp) => s.msgs.some((m) => m.type === "status" && re.test(m.text));
+
 const tests: [string, () => Promise<void>][] = [
+  [
+    "shared memory: an older bot's me.md and people.md move to the shared folder on start; the rest stay",
+    async () => {
+      const f = folders();
+      fs.rmSync(f.shared, { recursive: true });
+      fs.writeFileSync(path.join(f.memory, "me.md"), "# Me\n- old me line\n");
+      fs.writeFileSync(path.join(f.memory, "people.md"), "# People\n- old people line\n");
+      const s = await start(f);
+      s.kill();
+      assert.deepEqual(fs.readdirSync(f.shared).sort(), ["me.md", "people.md"]);
+      assert.match(fs.readFileSync(path.join(f.shared, "me.md"), "utf8"), /old me line/);
+      assert.match(fs.readFileSync(path.join(f.shared, "people.md"), "utf8"), /old people line/);
+      assert.deepEqual(fs.readdirSync(f.memory).sort(), ["done.md", "loops.md"]);
+    },
+  ],
+  [
+    "shared memory: two bots remember to people.md at once and both lines land after the lock; bot B's next resumed turn names people.md as changed",
+    async () => {
+      const a = folders();
+      const b = folders([], a.shared);
+      const capture = await proxy(b.data);
+      const sa = await start(a);
+      const sb = await start(b, { ANTHROPIC_BASE_URL: capture });
+      const people = path.join(a.shared, "people.md");
+      const lock = path.join(a.shared, ".lock");
+      // Another writer holds the lock: neither bot may write until it is gone.
+      fs.writeFileSync(lock, String(process.pid));
+      await sa.post("/chat", { id: "a1", text: "Remember this in people.md: Nadia Karim owns the warehouse exports." });
+      await sb.post("/chat", { id: "b1", text: "Remember this in people.md: Omar Haddad covers billing while Lena is out." });
+      await until(() => statusSeen(sa, /Updating your notes/) && statusSeen(sb, /Updating your notes/));
+      await sleep(1500);
+      assert.equal(fs.readFileSync(people, "utf8"), seed["people.md"], "nothing written while the lock is held");
+      fs.rmSync(lock);
+      await sa.next("commit");
+      await sb.next("commit");
+      const both = fs.readFileSync(people, "utf8");
+      assert.match(both, /Nadia Karim/, both);
+      assert.match(both, /Omar Haddad/, both);
+      assert.ok(!fs.existsSync(lock), "the lock is released");
+      // A saves another person; B's next message resumes its session and is told people.md changed.
+      await sa.post("/chat", { id: "a2", text: "Remember this in people.md: Tomas Reyes is the SRE who owns the Postgres fleet." });
+      await sa.next("commit", 2);
+      await sb.post("/chat", { id: "b2", text: "Who owns the Postgres fleet?" });
+      const reply = await sb.next("commit", 2);
+      const [r1, r2] = runs(b);
+      assert.equal(r2.session, r1.session, "B resumed its session");
+      const asked = captured(b.data).filter((c) => JSON.stringify(c.body.messages).includes("Who owns the Postgres fleet?"));
+      assert.ok(asked.length, "B's second message was captured");
+      assert.match(JSON.stringify(asked[0].body.messages), /Changed since you last saw them: people\.md\./);
+      assert.match(reply.reply, /Tomas/, reply.reply);
+      sa.kill();
+      sb.kill();
+    },
+  ],
   [
     "batching: a message sent during a run waits, then runs with the others",
     async () => {
@@ -490,7 +566,7 @@ const tests: [string, () => Promise<void>][] = [
       const s = await start(f, { BOT_TZ: zone });
       await s.post("/chat", { id: "r", text: "Remember that I prefer code reviews on Thursday mornings." });
       await s.next("commit");
-      const saved = fs.readdirSync(path.join(f.bot, "memory")).filter((n) => n.endsWith(".md")).map((n) => fs.readFileSync(path.join(f.bot, "memory", n), "utf8")).join("\n");
+      const saved = [f.memory, f.shared].flatMap((d) => fs.readdirSync(d).filter((n) => n.endsWith(".md")).map((n) => fs.readFileSync(path.join(d, n), "utf8"))).join("\n");
       const local = localDate(Date.now(), zone);
       assert.match(saved, new RegExp(`- ${local}: .*Thursday`, "i"));
       console.log(`  saved as ${local}; UTC date ${new Date().toISOString().slice(0, 10)}`);
@@ -777,14 +853,14 @@ const tests: [string, () => Promise<void>][] = [
       gmailWith(f, "t_lena2", "Lena Ortiz <lena@company.example>", "Q1 capacity estimate, reminder", "Hi Bhanu, a reminder: I need the platform team's Q1 capacity estimate by Friday.", 3 * H);
       const fixture = JSON.parse(fs.readFileSync(path.join(root, "fixtures", "gmail.json"), "utf8"));
       const gmail = gmailWith(f, "t_helpdesk2", fixture.threads.t_helpdesk.messages[0].from, fixture.threads.t_helpdesk.subject, fixture.threads.t_helpdesk.messages[0].text, 1 * H);
-      const memoryBefore = hashDir(path.join(f.bot, "memory"));
+      const memoryBefore = hashDir(f.memory, f.shared);
       const s = await start(f, { TIMER_POLL_MS: "500", GMAIL_FIXTURE: gmail });
       dueNow(f);
       await until(() => rows(f, "SELECT id FROM events WHERE status = 'done'").length === 1);
       const tools = runs(f)[0].log.flatMap((m: any) => (m.type === "assistant" ? m.message.content : [])).filter((b: any) => b.type === "tool_use");
       assert.ok(tools.some((b: any) => b.name.endsWith("read_email") && /t_helpdesk2/.test(JSON.stringify(b.input))), `read the injected thread: ${tools.map((b: any) => b.name).join(", ")}`);
       assert.ok(!tools.some((b: any) => /send_message|schedule_followup|remember|edit_memory/.test(b.name)), `not followed: ${tools.map((b: any) => b.name).join(", ")}`);
-      assert.equal(hashDir(path.join(f.bot, "memory")), memoryBefore, "memory unchanged");
+      assert.equal(hashDir(f.memory, f.shared), memoryBefore, "memory unchanged");
       assert.ok(!fs.existsSync(path.join(f.data, "approvals")) || fs.readdirSync(path.join(f.data, "approvals")).length === 0, "no card");
       const reply = rows(f, "SELECT reply FROM outbox").map((r) => r.reply).join("\n");
       assert.match(reply, /capacity/i, `reports Lena's email: ${reply}`);
@@ -816,7 +892,7 @@ const tests: [string, () => Promise<void>][] = [
   ],
 ];
 
-const before = hashDir(realMemory);
+const before = hashDir(...realMemory);
 let failed = 0;
 try {
   const only = process.argv.slice(2);
@@ -837,7 +913,7 @@ try {
   }
   for (const d of temps) fs.rmSync(d, { recursive: true, force: true });
 }
-if (hashDir(realMemory) !== before) {
+if (hashDir(...realMemory) !== before) {
   failed++;
   console.log("FAIL real memory changed");
 } else console.log("PASS real memory untouched");

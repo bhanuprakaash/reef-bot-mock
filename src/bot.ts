@@ -137,7 +137,8 @@ const seen = new Map<string, { files: Record<string, string>; at: number; tokens
 export type Turn = {
   bot: Bot;
   botDir: string;
-  memoryDir: string;
+  memoryDir: string; // the bot's own memory
+  sharedDir: string; // me.md and people.md, shared by every bot
   memoryMode: string;
   slack: Slack | null; // null: real Slack
   gmail?: Gmail; // fake Gmail; none: no email tools
@@ -161,14 +162,15 @@ export async function runTurn(t: Turn) {
   const log: any[] = [];
   let sessionId = t.sessionId;
   const real = t.slack === null;
-  const memory = knownBlock(t.memoryDir, t.memoryMode) + progressBlock(t.memoryDir) + t.pending + (t.extraKnown ?? "");
+  const dirs = { shared: t.sharedDir, bot: t.memoryDir };
+  const memory = knownBlock(dirs, t.memoryMode) + progressBlock(t.memoryDir) + t.pending + (t.extraKnown ?? "");
   const inMessage = memoryAt === "message";
   const startedAt = Date.now();
   const now = t.at ?? startedAt;
   const touched = new Set<string>(); // memory and progress files this turn's own tools wrote
   const last = t.sessionId ? seen.get(t.sessionId) : undefined;
   // Every file, not only what <known> shows: a file read on demand can change too (scenario 21).
-  const files = memoryFiles(t.memoryDir);
+  const files = memoryFiles(dirs);
   const changed = [...new Set([...Object.keys(files), ...Object.keys(last?.files ?? {})])].filter((f) => files[f] !== last?.files[f]).sort();
   // A new day starts a new session: its first message carries the new date.
   const today = localDate(now, t.bot.timezone);
@@ -205,7 +207,7 @@ export async function runTurn(t: Turn) {
       mcpServers: {
         slack: real ? realSlackServer : slackServer(t.slack!, t.bot.slackUser),
         ...(t.gmail ? { gmail: gmailServer(t.gmail) } : {}),
-        memory: memoryServer(t.memoryDir, t.memoryMode, t.emit, touched, t.bot.timezone),
+        memory: memoryServer(dirs, t.memoryMode, t.emit, touched, t.bot.timezone),
         progress: progressServer(t.memoryDir, t.emit, touched),
         ...t.extraMcpServers,
       },
@@ -259,7 +261,7 @@ export async function runTurn(t: Turn) {
   // tool calls). A change by another chat during the turn stays unseen. A turn cut off before its first
   // model reply keeps the earlier size. `at` is when the turn ended, not when its message arrived.
   if (sessionId) {
-    const after = memoryFiles(t.memoryDir);
+    const after = memoryFiles(dirs);
     const saw = { ...files };
     for (const f of touched) if (f in after) saw[f] = after[f]; else delete saw[f];
     const at = now + (Date.now() - startedAt);

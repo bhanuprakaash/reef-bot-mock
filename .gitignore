@@ -3,6 +3,8 @@ node_modules/
 data/
 # a bot's memory fills with real personal facts; created from headers on first start
 bots/*/memory/
+# me.md and people.md, shared by every bot
+/memory/
 .env*
 *.log
 .DS_Store

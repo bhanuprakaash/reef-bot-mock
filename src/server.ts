@@ -8,11 +8,12 @@ import * as cards from "./approvals.ts";
 import { ensureMemory, loadGmail, loadSlack, notifyServer, postMessage, timersBlock, timersServer, type Staged } from "./tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
-const dataDir = process.env.DATA ?? path.join(root, "data");
 const botDir = process.env.BOT_DIR ?? path.join(root, "bots", process.env.BOT ?? "catchup");
+const dataDir = process.env.DATA ?? path.join(root, "data", path.basename(botDir));
 const bot = loadBot(botDir);
-const memoryDir = path.join(botDir, "memory");
-ensureMemory(memoryDir);
+const memoryDir = process.env.BOT_MEMORY_DIR ?? path.join(botDir, "memory");
+const sharedDir = process.env.SHARED_MEMORY_DIR ?? path.join(root, "memory");
+ensureMemory({ shared: sharedDir, bot: memoryDir });
 const store = { dir: path.join(dataDir, "approvals"), memoryDir, owner: bot.owner };
 const memoryMode: string = process.env.MEMORY ?? bot.memoryMode;
 const runsFile = path.join(dataDir, "runs.jsonl");
@@ -185,6 +186,7 @@ async function run(runId: string, rows: Row[]) {
       bot,
       botDir,
       memoryDir,
+      sharedDir,
       memoryMode,
       slack,
       gmail: timer ? gmail : undefined,

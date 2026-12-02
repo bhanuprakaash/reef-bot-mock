@@ -165,24 +165,71 @@ export function gmailServer(gmail: Gmail) {
 
 const fileName = z.string().describe("memory file, e.g. people.md");
 
-const memoryPath = (dir: string, file: string) => path.join(dir, path.basename(file.endsWith(".md") ? file : `${file}.md`));
+// Memory lives in two folders: `shared` (me.md and people.md, the same for every bot) and `bot` (the rest).
+export type Dirs = { shared: string; bot: string };
+const sharedFiles = new Set(["me.md", "people.md"]);
+// The file's name as stored: shared names compared without case, so "Me.md" is me.md.
+const memoryName = (file: string) => {
+  const name = path.basename(/\.md$/i.test(file) ? file : `${file}.md`);
+  return sharedFiles.has(name.toLowerCase()) ? name.toLowerCase() : name;
+};
+export const memoryPath = (d: Dirs, file: string) => {
+  const name = memoryName(file);
+  return path.join(sharedFiles.has(name) ? d.shared : d.bot, name);
+};
+const botFiles = (d: Dirs) => (fs.existsSync(d.bot) ? fs.readdirSync(d.bot).filter((f) => f.endsWith(".md") && !sharedFiles.has(f.toLowerCase())) : []);
+const memoryNames = (d: Dirs) => [...[...sharedFiles].filter((f) => fs.existsSync(path.join(d.shared, f))), ...botFiles(d)].sort();
+
+// One lock for every memory write, in the shared folder, held across the whole read-change-write: two
+// bots can write people.md at once. The file holds the writer's pid; a dead writer's lock is taken over.
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e: any) {
+    return e.code === "EPERM";
+  }
+};
+export async function locked<T>(d: Dirs, fn: () => T): Promise<T> {
+  const lock = path.join(d.shared, ".lock");
+  for (const end = Date.now() + 30_000; ; await new Promise((r) => setTimeout(r, 50))) {
+    try {
+      fs.writeFileSync(lock, String(process.pid), { flag: "wx" });
+      break;
+    } catch (e: any) {
+      if (e.code !== "EEXIST") throw e;
+    }
+    const pid = Number(fs.existsSync(lock) && fs.readFileSync(lock, "utf8"));
+    if (pid && !alive(pid)) fs.rmSync(lock, { force: true });
+    else if (Date.now() > end) throw new Error("memory is busy (another bot is writing); try again");
+  }
+  try {
+    return fn();
+  } finally {
+    fs.rmSync(lock, { force: true });
+  }
+}
+// Temp file + rename: a reader never sees half a file.
+export const writeMemory = (p: string, body: string) => {
+  fs.writeFileSync(`${p}.tmp`, body);
+  fs.renameSync(`${p}.tmp`, p);
+};
 
 // Ends every memory write's result. The answer used to go missing right here: worked out before the
 // save, then a final message that only reported the save (testing.md, "hidden answer").
 const unseen = " The owner hasn't seen anything from this turn yet: the answer to what they asked still goes in your final message, in full.";
 
-export function memoryServer(dir: string, mode: string, emit: Emit, touched: Set<string>, tz: string) {
+export function memoryServer(dirs: Dirs, mode: string, emit: Emit, touched: Set<string>, tz: string) {
   const tools = [
     tool(
       "remember",
       "Save one fact for later as a dated line in a memory file (created if missing).",
       { file: fileName, line: z.string() },
       async ({ file, line }) => {
-        const p = memoryPath(dir, file);
+        const p = memoryPath(dirs, file);
         // The owner's date, not UTC's: a save at 1am in India is still today there.
         const entry = `- ${localDate(Date.now(), tz)}: ${line.replace(/^- /, "")}`;
-        if (!fs.existsSync(p)) fs.writeFileSync(p, `# ${path.basename(p, ".md")}\n`);
-        fs.appendFileSync(p, `${entry}\n`);
+        await locked(dirs, () => writeMemory(p, `${fs.existsSync(p) ? fs.readFileSync(p, "utf8") : `# ${path.basename(p, ".md")}\n`}${entry}\n`));
         touched.add(path.basename(p));
         emit({ type: "memory", action: "remember", file: path.basename(p), text: entry });
         return text(`saved to ${path.basename(p)}.${unseen}`);
@@ -193,12 +240,15 @@ export function memoryServer(dir: string, mode: string, emit: Emit, touched: Set
       "Change or remove text in a memory file. `old` must match exactly once; empty `new` removes it.",
       { file: fileName, old: z.string(), new: z.string() },
       async ({ file, old, new: replacement }) => {
-        const p = memoryPath(dir, file);
-        if (!fs.existsSync(p)) return fail(`no memory file ${path.basename(p)}`);
-        const body = fs.readFileSync(p, "utf8");
-        const count = body.split(old).length - 1;
-        if (count !== 1) return fail(`"old" matched ${count} times; it must match exactly once`);
-        fs.writeFileSync(p, body.replace(old, replacement).replace(/\n\n+/g, "\n"));
+        const p = memoryPath(dirs, file);
+        const error = await locked(dirs, () => {
+          if (!fs.existsSync(p)) return `no memory file ${path.basename(p)}`;
+          const body = fs.readFileSync(p, "utf8");
+          const count = body.split(old).length - 1;
+          if (count !== 1) return `"old" matched ${count} times; it must match exactly once`;
+          writeMemory(p, body.replace(old, replacement).replace(/\n\n+/g, "\n"));
+        });
+        if (error) return fail(error);
         touched.add(path.basename(p));
         emit({ type: "memory", action: "edit", file: path.basename(p), text: replacement || `removed: ${old}` });
         return text(`updated ${path.basename(p)}.${unseen}`);
@@ -207,7 +257,7 @@ export function memoryServer(dir: string, mode: string, emit: Emit, touched: Set
   ];
   tools.push(
     tool("read_memory", "Read a memory file listed in the index.", { file: fileName }, async ({ file }) => {
-      const p = memoryPath(dir, file);
+      const p = memoryPath(dirs, file);
       return fs.existsSync(p) ? text(fs.readFileSync(p, "utf8")) : fail(`no memory file ${path.basename(p)}`);
     }),
   );
@@ -305,13 +355,13 @@ export function progressBlock(dir: string) {
     : "";
 }
 
-// Every memory and progress file with its contents, keyed by its path in the memory folder.
-export const memoryFiles = (dir: string): Record<string, string> =>
-  Object.fromEntries(
-    [...fs.readdirSync(dir).filter((f) => f.endsWith(".md")), ...progressIds(dir).map((id) => `progress/${id}.md`)]
-      .sort()
-      .map((f) => [f, fs.readFileSync(path.join(dir, f), "utf8")]),
-  );
+// Every memory and progress file with its contents, from both folders: another bot's write to people.md
+// shows up as a change here too.
+export const memoryFiles = (d: Dirs): Record<string, string> =>
+  Object.fromEntries([
+    ...memoryNames(d).map((f) => [f, fs.readFileSync(memoryPath(d, f), "utf8")]),
+    ...progressIds(d.bot).map((id) => [`progress/${id}.md`, fs.readFileSync(progressFile(d.bot, id), "utf8")]),
+  ]);
 
 // A new bot's memory: one file per kind, each with its description line.
 const starter: Record<string, string> = {
@@ -321,10 +371,14 @@ const starter: Record<string, string> = {
   "done.md": "# Done: closed loops and how they closed\n",
 };
 
-export function ensureMemory(dir: string) {
+export function ensureMemory(d: Dirs) {
+  const dir = d.bot;
+  fs.mkdirSync(d.shared, { recursive: true });
   fs.mkdirSync(dir, { recursive: true });
-  for (const [file, body] of Object.entries(starter))
-    if (!fs.existsSync(path.join(dir, file))) fs.writeFileSync(path.join(dir, file), body);
+  // A bot from before the shared folder: its me.md and people.md become the shared ones, unless there are some.
+  for (const f of sharedFiles)
+    if (fs.existsSync(path.join(dir, f)) && !fs.existsSync(path.join(d.shared, f))) fs.renameSync(path.join(dir, f), path.join(d.shared, f));
+  for (const [file, body] of Object.entries(starter)) if (!fs.existsSync(memoryPath(d, file))) fs.writeFileSync(memoryPath(d, file), body);
   // Drafts saved before progress/ existed: one item each, so none is lost.
   const old = path.join(dir, "drafts.json");
   if (!fs.existsSync(old)) return;
@@ -346,9 +400,9 @@ export function ensureMemory(dir: string) {
 const archives = new Set(["done.md"]);
 
 // What goes in <known>: everything but archives (push), an index (pull), or me.md plus an index (hybrid).
-export function knownBlock(dir: string, mode: string) {
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".md")).sort();
-  const read = (f: string) => fs.readFileSync(path.join(dir, f), "utf8").trim();
+export function knownBlock(d: Dirs, mode: string) {
+  const files = memoryNames(d);
+  const read = (f: string) => fs.readFileSync(memoryPath(d, f), "utf8").trim();
   const index = (list: string[]) =>
     list.length
       ? "Memory files (read with read_memory):\n" +
