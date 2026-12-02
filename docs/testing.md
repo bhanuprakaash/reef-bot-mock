@@ -658,6 +658,25 @@ in full and that the claim was "weaker than I made it sound".
     (nothing reaches the owner from a tidy); 206 wrote nothing and **proposed no card** for `me.md`'s
     contradiction (email vs Slack DM) or near-repeat (short replies), which the check allows.
 
+**`PostToolUse` spike (group 8, item 38), 2026-12-02** (SDK 0.3.332, Haiku, a script outside the repo;
+one tool returning 250 JSON lines, 77,268 characters, built in-process and as a stdio MCP server; a hook
+returning the first 16,000 characters cut on a line end plus a `paging:` line). Built: nothing.
+
+| Server | Hook | What the hook got as `tool_response` | What the model got |
+| --- | --- | --- | --- |
+| in-process | none | (no hook) | the SDK's refusal, 1,355 characters: result "exceeds maximum allowed tokens", saved to a file under `~/.claude/projects/…/tool-results/` |
+| in-process | `updatedMCPToolOutput` or `updatedToolOutput` (string) | the refusal text, 1,355 characters | the hook's page, 15,826 characters |
+| stdio | none | (no hook) | the same refusal |
+| stdio | either field, string or content blocks | the refusal text | the hook's page |
+
+- **The refusal comes first.** The hook fires for both server kinds and its output replaces what the
+  model sees, but it never sees the real result: only the refusal and the saved file's path. A cap
+  would have to read that file back, and the SDK writes the file either way. The gate ("the hook
+  replaces the output before the refusal") fails, so no cap: a tool that pages its own result (as the
+  fake ones now do) is the fix. Revisit when an external tool we can't change returns more than a
+  page and the SDK gives hooks the original.
+- Not run: a result between a page and the refusal limit (where a cap could work), error results.
+
 What the rounds found:
 
 - **Harness bugs, not the bot:** links read with escaped slashes (a false 3/17); fake links shaped like
