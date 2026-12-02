@@ -180,6 +180,7 @@ async function run(runId: string, rows: Row[]) {
         const { label } = JSON.parse(r.meta);
         return label ? { say: label, reply: r.reply, timer: true } : { say: r.prompt, reply: r.reply };
       });
+    const open = timer ? openItems() : [];
     const { sessionId, log, result } = await runTurn({
       bot,
       botDir,
@@ -191,7 +192,7 @@ async function run(runId: string, rows: Row[]) {
       history,
       prompt,
       pending: cards.pendingBlock(store),
-      extraKnown: timersBlock(db, bot.timezone) + (timer?.kind === "routine" ? bookmarksBlock(started) : "") + (timer ? ledgerBlock(started) : ""),
+      extraKnown: timersBlock(db, bot.timezone) + (timer?.kind === "routine" ? bookmarksBlock(started) : "") + (timer ? ledgerBlock(open) : ""),
       emit,
       signal: abort.signal,
       cacheTtl: timer ? "5m" : "1h",
@@ -258,14 +259,16 @@ function bookmarksBlock(started: number) {
   );
 }
 
-// Open items earlier runs reported, with how long each has been open in the owner's days (day 1: the day
-// it was first reported).
-function ledgerBlock(started: number) {
-  const day = (ms: number) => Date.parse(localDate(ms, bot.timezone)) / 86_400_000;
-  const open = db.prepare("SELECT stable_id, summary, first_reported, last_reported FROM ledger WHERE status = 'open' ORDER BY first_reported").all() as any[];
+const openItems = () => db.prepare("SELECT stable_id, summary, first_reported, last_reported FROM ledger WHERE status = 'open' ORDER BY first_reported").all() as any[];
+function ledgerBlock(open: any[]) {
+  const date = (ms: number) => localDate(ms, bot.timezone);
+  const asked = (r: any) => {
+    const ts = r.stable_id.match(/^slack:[^:]+:(\d{4}-\d\d-\d\dT\d\d:\d\d)/)?.[1];
+    return ts ? `asked ${date(Date.parse(`${ts}Z`))}` : `first reported ${date(r.first_reported)}`;
+  };
   return open.length
     ? "\n<ledger>\nOpen items earlier runs reported:\n" +
-        open.map((r) => `- today is day ${day(started) - day(r.first_reported) + 1} (first reported ${localDate(r.first_reported, bot.timezone)}, last reported ${localDate(r.last_reported, bot.timezone)}): ${r.stable_id}: ${r.summary}`).join("\n") +
+        open.map((r) => `- ${r.stable_id}: ${asked(r)}, last reported ${date(r.last_reported)}: ${r.summary}`).join("\n") +
         "\n</ledger>"
     : "";
 }
