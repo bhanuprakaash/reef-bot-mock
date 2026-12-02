@@ -139,7 +139,7 @@ export async function runSend(config: any, tool: string, input: Record<string, u
       tools: [],
       settingSources: [],
       strictMcpConfig: true,
-      mcpServers: { slack: config },
+      mcpServers: { slack: { ...config, alwaysLoad: true } }, // the one tool must be in the prompt, not behind tool search
       cwd: workDir,
       env: { PATH: process.env.PATH, HOME: process.env.HOME, USER: process.env.USER, ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL },
       canUseTool: async (name, given, { toolUseID }) => {
