@@ -11,7 +11,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { seed } from "./scenarios.ts";
 import { loadBot, localDate, localTime, nextSlot, stamp, zoned } from "../src/bot.ts";
-import { loadGmail, loadSlack, readMemory, rollDone, saveTidyHashes } from "../src/tools.ts";
+import { loadGmail, loadSlack, readMemory, rollDone, saveTidyHashes, tidyChanged } from "../src/tools.ts";
 import * as cards from "../src/approvals.ts";
 import { scenarios } from "./scenarios.ts";
 import { tidyHeldout } from "./tidy-heldout.ts";
@@ -273,6 +273,7 @@ const tests: [string, () => Promise<void>][] = [
       const old = `- ${day(15)}: Marta Silva is waiting on Bhanu's sign-off for the Kafka retention change.`;
       const recent = `- ${day(14)}: Ines Duarte is waiting on the Q4 capacity forecast.`;
       fs.writeFileSync(loops, `${seed["loops.md"]}${old}\n${recent}\n${recent}\n`);
+      fs.appendFileSync(path.join(f.shared, "me.md"), "- Bhanu wants times in IST.\n- Bhanu wants times in IST.\n");
       await saveTidyHashes(memoryOf(f));
       const s = await start(f, { TIMER_POLL_MS: "500" });
       assert.equal((await tidyNow(f, s)).status, "done");
@@ -287,6 +288,8 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal((await tidyNow(f, s, 2)).status, "done");
       assert.equal(modelCalls(runs(f)[1]), 0);
       assert.equal(fs.readFileSync(loops, "utf8").split("[stale").length, 2, "marked once");
+      // me.md's repeat: one card from the code pass, not a new one every night.
+      assert.equal(cardsOf(f).filter((c) => c.kind === "memory" && c.status === "pending").length, 1, JSON.stringify(cardsOf(f)));
       s.kill();
     },
   ],
@@ -347,6 +350,16 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(rows(f, "SELECT id FROM outbox").length, 0, "no outbox row");
       assert.ok(!row.log.some((m: any) => m.type === "assistant" && m.message.content.some((b: any) => b.type === "tool_use" && !b.name.startsWith("mcp__memory__"))), "memory tools only");
       s.kill();
+    },
+  ],
+  [
+    "tidy: two bots starting a tidy at the same moment: only one gets the shared people.md",
+    async () => {
+      const a = folders();
+      const b = folders([], a.shared);
+      fs.appendFileSync(path.join(a.shared, "people.md"), `- ${day(1)}: Nadia Karim: data team.\n`);
+      const [fa, fb] = await Promise.all([tidyChanged(memoryOf(a)), tidyChanged(memoryOf(b))]);
+      assert.equal([fa, fb].filter((x) => x.includes("people.md")).length, 1, `${fa} | ${fb}`);
     },
   ],
   [

@@ -272,7 +272,7 @@ async function tidy(runId: string, abort: AbortController) {
   const prompt = (files: string[]) =>
     tidyPrompt.replaceAll("{owner}", bot.owner).replace("{files}", files.join(", "));
   try {
-    const files = tidyChanged(dirs);
+    const files = await tidyChanged(dirs);
     await tidyCode(dirs, Date.now(), bot.timezone);
     const repeated = meDuplicates(dirs);
     if (repeated && !cards.proposeMemory(store, `tidy-${runId}`, { file: "me.md", ...repeated, date: localDate(Date.now(), bot.timezone) }))

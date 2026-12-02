@@ -312,7 +312,15 @@ export async function rollDone(d: Dirs, now: number, tz: string) {
 const tidied = ["me.md", "people.md", "loops.md", "done.md"];
 const hashOf = (p: string) => (fs.existsSync(p) ? crypto.createHash("sha1").update(fs.readFileSync(p)).digest("hex") : "");
 const hashes = (dir: string): Record<string, string> => (fs.existsSync(path.join(dir, ".tidy.json")) ? JSON.parse(fs.readFileSync(path.join(dir, ".tidy.json"), "utf8")) : {});
-export const tidyChanged = (d: Dirs) => tidied.filter((f) => hashOf(memoryPath(d, f)) !== hashes(path.dirname(memoryPath(d, f)))[f]);
+// Shared files are claimed under the lock: another bot starting its tidy at the same moment skips them.
+export const tidyChanged = (d: Dirs) =>
+  locked(d, () => {
+    const changed = tidied.filter((f) => hashOf(memoryPath(d, f)) !== hashes(path.dirname(memoryPath(d, f)))[f]);
+    const shared = hashes(d.shared);
+    for (const f of changed) if (path.dirname(memoryPath(d, f)) === d.shared) shared[f] = hashOf(memoryPath(d, f));
+    writeMemory(path.join(d.shared, ".tidy.json"), JSON.stringify(shared));
+    return changed;
+  });
 export const saveTidyHashes = (d: Dirs) =>
   locked(d, () => {
     for (const dir of [d.shared, d.bot])
