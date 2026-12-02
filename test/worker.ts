@@ -1420,7 +1420,7 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
   [
-    "send run: over the fake Slack it posts exactly the given text and reports sent; a tool the server lacks gives failed and posts nothing",
+    "send run: over the fake Slack it posts exactly the given text and reports sent; a tool the server lacks, or a call the gate denies, gives failed and posts nothing",
     async () => {
       const slack = loadSlack(path.join(root, "fixtures", "slack.json"));
       const eng = slack.channels.C_ENG.messages;
@@ -1433,6 +1433,10 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(none.status, "failed", JSON.stringify(none));
       assert.match(String(none.result), /nothing was sent/);
       assert.equal(eng.length, before + 1, "the refused run posted nothing");
+      // The prompt can't carry a key set to undefined, so the model's call differs from what the gate allows.
+      const denied = await runSend(slackServer(slack, "Bhanu"), "mcp__slack__send_message", { channel: "eng", text, reply_to: undefined });
+      assert.equal(denied.status, "failed", JSON.stringify(denied));
+      assert.equal(eng.length, before + 1, "the denied call posted nothing");
     },
   ],
   [
