@@ -176,6 +176,32 @@ function samAsks(f: Folders, ago: number) {
   const file = slackWith(f, "D_SAMK", "U_SAMK", "Reminder: I need the December on-call schedule before Friday's planning meeting.", ago);
   return { file, id: `slack:D_SAMK:${loadSlack(file).channels.D_SAMK.messages.at(-1)!.ts}` };
 }
+const SLACK_HALF = "Slack had more than I read this time; the next brief picks up the rest.";
+// A copy of the Slack fixture where #audit-log holds 250 messages from the last four hours: well over one 16k page.
+function auditLog(f: Folders) {
+  const users = ["U_RAVI", "U_PRIYA", "U_SAMK", "U_LENA"];
+  return fixtureWith(
+    f,
+    "slack",
+    (x, ts) => {
+      const messages = Array.from({ length: 250 }, (_, i) => ({
+        ts: new Date(Date.parse(`${ts}Z`) - (249 - i) * 60_000).toISOString().slice(0, 16),
+        user: users[i % users.length],
+        text: `Audit entry ${i}: checked the nightly export for batch ${i * 7}, found nothing unusual; details in https://docs.example/audit/${i}. ${"Routine step logged. ".repeat(4)}`,
+      }));
+      x.channels.C_AUDIT = { name: "audit-log", messages };
+    },
+    60_000,
+  );
+}
+// The text of a run's #audit-log read_channel results, in order.
+function auditReads(log: any[]) {
+  const blocks = log.flatMap((m: any) => (Array.isArray(m.message?.content) ? m.message.content : []));
+  const ids = blocks.filter((b: any) => b.type === "tool_use" && /read_channel$/.test(b.name) && /C_AUDIT|audit-log/.test(b.input.channel)).map((b: any) => b.id);
+  return blocks
+    .filter((b: any) => b.type === "tool_result" && ids.includes(b.tool_use_id))
+    .map((b: any) => (typeof b.content === "string" ? b.content : b.content.map((c: any) => c.text ?? "").join("")));
+}
 const SAM_ITEM = "Sam Kumar waiting on the December on-call schedule before Friday's planning meeting";
 const SLACK_DOWN = "Couldn't read Slack this time, so this doesn't cover it; the next brief will.";
 const set = (f: Folders, sql: string, ...args: any[]) => exec(f, sql, ...args);
@@ -1147,6 +1173,54 @@ const tests: [string, () => Promise<void>][] = [
       for (const r of rows(f, "SELECT reply FROM outbox")) assert.doesNotMatch(r.reply, /Couldn't read/);
       assert.ok(bookmark(f, "slack") >= t0, "Slack's bookmark moved");
       s.kill();
+    },
+  ],
+  [
+    "half-read: a routine that stops at has_more keeps the source's bookmark and ends with the 'had more than I read' line",
+    async () => {
+      const prompt = "Morning brief: what's new in #audit-log and in my email since the last brief. Read only the first page of #audit-log: don't use cursor, don't ask for more. Pass what you found to notify_owner.";
+      const f = folders([{ ...brief(), prompt }]);
+      (await start(f)).kill();
+      const old = Date.now() - 20 * H;
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?), ('gmail', ?, ?)", old, old, old, old);
+      const gmail = gmailWith(f, "t_budget", "Lena Ortiz <lena@company.example>", "Cloud budget sign-off", "Bhanu, I need your sign-off on the January cloud budget by Wednesday.", 2 * H);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: auditLog(f), GMAIL_FIXTURE: gmail });
+      const t0 = Date.now();
+      dueNow(f);
+      const { reply } = await s.next("commit");
+      s.kill();
+      const results = auditReads(runs(f)[0].log);
+      assert.ok(results.length, "the run read #audit-log");
+      assert.match(results[0], /"has_more":true/);
+      assert.doesNotMatch(results.at(-1)!, /"has_more":false/, "no later page reached the end");
+      assert.ok(reply.endsWith(SLACK_HALF), `ends with the line: ${reply}`);
+      assert.equal(reply.split(SLACK_HALF).length, 2, "the line once");
+      assert.equal(rows(f, "SELECT reply FROM outbox")[0].reply, reply);
+      assert.equal(bookmark(f, "slack"), old, "Slack's bookmark unchanged");
+      assert.ok(bookmark(f, "gmail") >= t0, "Gmail's bookmark moved");
+      console.log(`  read_channel pages: ${results.length}; reply: ${reply.replace(/\n/g, " ").slice(-300)}`);
+    },
+  ],
+  [
+    "half-read: a routine that pages to the end moves the bookmark and adds no line",
+    async () => {
+      const prompt = "Morning brief: what's new in #audit-log and in my email since the last brief. Read every message in #audit-log, to the last page. Pass what you found to notify_owner.";
+      const f = folders([{ ...brief(), prompt }]);
+      (await start(f)).kill();
+      const old = Date.now() - 20 * H;
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?), ('gmail', ?, ?)", old, old, old, old);
+      const gmail = gmailWith(f, "t_budget", "Lena Ortiz <lena@company.example>", "Cloud budget sign-off", "Bhanu, I need your sign-off on the January cloud budget by Wednesday.", 2 * H);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: auditLog(f), GMAIL_FIXTURE: gmail });
+      const t0 = Date.now();
+      dueNow(f);
+      const { reply } = await s.next("commit");
+      s.kill();
+      const results = auditReads(runs(f)[0].log);
+      assert.ok(results.length >= 2, `${results.length} read_channel calls`);
+      assert.match(results.at(-1)!, /"has_more":false/);
+      assert.ok(bookmark(f, "slack") >= t0, "Slack's bookmark moved");
+      assert.doesNotMatch(reply, /had more than I read/);
+      console.log(`  read_channel pages: ${results.length}; reply: ${reply.replace(/\n/g, " ").slice(-300)}`);
     },
   ],
   [

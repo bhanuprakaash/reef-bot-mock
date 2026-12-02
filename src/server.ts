@@ -224,18 +224,20 @@ async function run(runId: string, rows: Row[]) {
     if (result?.subtype !== "success") throw new Error(result?.subtype ?? "no result");
     if (result.is_error) throw new Error(result.result || "error");
     const meta = { usd, ms: Date.now() - started, turns: result.num_turns, ...(label ? { label } : {}) };
-    const { read, failed } = reads(log);
+    const { read, failed, half } = reads(log);
     // A source that couldn't be read is never a quiet day: the worker says so, after the brief or alone.
     const unread = [...failed].map((s) => sourceName[s]).join(" and ");
     const failedLine = timer && unread ? `Couldn't read ${unread} this time, so this doesn't cover it${timer.kind === "routine" ? "; the next brief will" : ""}.` : "";
+    const partial = timer?.kind === "routine" ? [...half].filter((s) => !failed.has(s)).map((s) => sourceName[s]).join(" and ") : "";
+    const halfLine = partial ? `${partial} had more than I read this time; the next brief picks up the rest.` : "";
     // A timer run says only what it passed to notify_owner; one that passed nothing is silent: no row.
-    const text: string = timer ? [staged.notes.join("\n\n"), failedLine].filter(Boolean).join("\n\n") : result.result || reply;
+    const text: string = timer ? [staged.notes.join("\n\n"), failedLine, halfLine].filter(Boolean).join("\n\n") : result.result || reply;
     const target = timer?.target ?? "web";
     transaction(() => {
       if (timer?.kind === "routine") {
         for (const source of sources) db.prepare("INSERT OR IGNORE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, started - firstWindow, Date.now());
         for (const source of read)
-          if (!failed.has(source)) db.prepare("INSERT OR REPLACE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, started, Date.now());
+          if (!failed.has(source) && !half.has(source)) db.prepare("INSERT OR REPLACE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, started, Date.now());
       }
       const now = Date.now();
       for (const i of staged.items)
@@ -366,14 +368,17 @@ function ledgerBlock(open: any[]) {
 // A source is failed when its server didn't connect, or any of its tools errored with something other
 // than an answer (matched at the start, so a channel named timeout-alerts can't count). One failed call
 // keeps the bookmark, even if a retry worked: the retry may have read less. A wrong freeze reads again; a
-// wrong advance loses messages. A source counts as read only through a tool that reads messages.
+// wrong advance loses messages. A source counts as read only through a tool that reads messages. A source is
+// half-read when the last result of a read (same tool and input but the cursor) ends at has_more: it keeps the
+// bookmark like a failed one, and is told apart because part of it was read.
 // Real Slack's MCP puts "execution_failed: " before the code.
 const answer = /^(execution_failed: )?(channel_not_found|not_in_channel|thread_not_found|can't read since)/;
 const reading = /^(read_channel|read_thread|search|list_emails|read_email)/;
 function reads(log: any[]) {
   const read = new Set<string>();
   const failed = new Set<string>();
-  const calls = new Map<string, { source: string; tool: string }>();
+  const calls = new Map<string, { source: string; tool: string; key: string }>();
+  const more = new Map<string, { source: string; more: boolean }>();
   for (const m of log) {
     if (m.type === "system" && m.subtype === "init")
       for (const source of sources) if (m.mcp_servers.find((s: any) => s.name === source)?.status !== "connected") failed.add(source);
@@ -381,18 +386,20 @@ function reads(log: any[]) {
       for (const b of m.message.content) {
         if (b.type !== "tool_use") continue;
         const [, source, tool = ""] = b.name.split("__");
-        if (sources.includes(source) && !/send_message/.test(b.name)) calls.set(b.id, { source, tool: tool.replace(/^slack_/, "") });
+        const { cursor, ...input } = b.input;
+        if (sources.includes(source) && !/send_message/.test(b.name)) calls.set(b.id, { source, tool: tool.replace(/^slack_/, ""), key: `${b.name} ${JSON.stringify(input)}` });
       }
     if (m.type === "user" && Array.isArray(m.message.content))
       for (const b of m.message.content) {
         const call = b.type === "tool_result" && calls.get(b.tool_use_id);
         if (!call) continue;
-        const error = !b.is_error ? "" : typeof b.content === "string" ? b.content : (b.content ?? []).map((c: any) => c.text ?? "").join("");
-        if (b.is_error && !answer.test(error)) failed.add(call.source);
+        const body = typeof b.content === "string" ? b.content : (b.content ?? []).map((c: any) => c.text ?? "").join("");
+        if (b.is_error && !answer.test(body)) failed.add(call.source);
         else if (reading.test(call.tool)) read.add(call.source);
+        if (!b.is_error) more.set(call.key, { source: call.source, more: /^paging: \{.*"has_more":true/.test(body.trimEnd().split("\n").at(-1)!) });
       }
   }
-  return { read, failed };
+  return { read, failed, half: new Set([...more.values()].filter((m) => m.more).map((m) => m.source)) };
 }
 const sourceName: Record<string, string> = { slack: "Slack", gmail: "Gmail" };
 
