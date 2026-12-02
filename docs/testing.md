@@ -929,8 +929,9 @@ forbidden-path job once each; each passed alone.
   the log must be kept outside `runTurn` to be read after the throw.
 - The model also names an expired sign-in in its own words, so the expiry shows twice (as with the
   failed-read line): repeated, not wrong.
-- Not run yet: the real sends (a click to a person the owner names; a brief to the owner's DM). They
-  wait for the owner's recipient and yes.
+- Not run yet, by the owner's call (2026-12-02: ship now, test later): a real click send to a person
+  the owner names, a real brief to the owner's DM, and a real crash mid-send. Until then the send run
+  is proven only on fake Slack.
 
 What the rounds found:
 
