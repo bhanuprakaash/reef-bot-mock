@@ -11,7 +11,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { seed } from "./scenarios.ts";
 import { loadBot, localDate, localTime, nextSlot, stamp, zoned } from "../src/bot.ts";
-import { loadGmail, loadSlack } from "../src/tools.ts";
+import { loadGmail, loadSlack, readMemory, rollDone } from "../src/tools.ts";
+import { scenarios } from "./scenarios.ts";
 
 const root = path.join(import.meta.dirname, "..");
 const realBot = path.join(root, "bots", "catchup");
@@ -222,6 +223,62 @@ const toolResults = (log: any[]) =>
   log.filter((m) => m.type === "user" && Array.isArray(m.message.content)).flatMap((m) => m.message.content).filter((b: any) => b.type === "tool_result").map((b: any) => JSON.stringify(b.content));
 
 const tests: [string, () => Promise<void>][] = [
+  [
+    "done rollover: a three-month done.md keeps the last 30 days; older lines move to done/YYYY-MM.md by their date; done/2026-10.md reads, ../ doesn't",
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-roll-"));
+      temps.push(dir);
+      const dirs = { shared: path.join(dir, "shared"), bot: path.join(dir, "bot") };
+      fs.mkdirSync(dirs.shared);
+      fs.mkdirSync(dirs.bot);
+      const header = "# Done: closed loops and how they closed\n";
+      fs.writeFileSync(
+        path.join(dirs.bot, "done.md"),
+        header +
+          [
+            "- 2026-09-14: Sent Aiko the retry budget.",
+            "- 2026-10-01: Closed the schema review with Bruno.",
+            "- 2026-10-31: Chen got the on-call swap.",
+            "- 2026-11-01: Dara's flaky test fixed.",
+            "a line with no date",
+            "- 2026-11-02: Elif got the dashboard access.",
+            "- 2026-12-01: Femi signed the vendor contract.",
+          ].join("\n") +
+          "\n",
+      );
+      fs.mkdirSync(path.join(dirs.bot, "done"));
+      fs.writeFileSync(path.join(dirs.bot, "done", "2026-10.md"), "# Done in 2026-10: closed loops archived from done.md\n- 2026-10-01: an earlier roll.\n");
+      // 2026-12-02 in Asia/Kolkata: the last 30 days start on 2026-11-02.
+      await rollDone(dirs, Date.parse("2026-12-02T06:00:00Z"), "Asia/Kolkata");
+      const read = (f: string) => fs.readFileSync(path.join(dirs.bot, f), "utf8");
+      assert.equal(read("done.md"), header + "a line with no date\n- 2026-11-02: Elif got the dashboard access.\n- 2026-12-01: Femi signed the vendor contract.\n");
+      assert.equal(read("done/2026-09.md"), "# Done in 2026-09: closed loops archived from done.md\n- 2026-09-14: Sent Aiko the retry budget.\n");
+      assert.equal(read("done/2026-10.md"), "# Done in 2026-10: closed loops archived from done.md\n- 2026-10-01: an earlier roll.\n- 2026-10-01: Closed the schema review with Bruno.\n- 2026-10-31: Chen got the on-call swap.\n");
+      assert.equal(read("done/2026-11.md"), "# Done in 2026-11: closed loops archived from done.md\n- 2026-11-01: Dara's flaky test fixed.\n");
+      await rollDone(dirs, Date.parse("2026-12-02T06:00:00Z"), "Asia/Kolkata");
+      assert.equal(read("done/2026-10.md").split("\n").length, 5, "a second roll the same day moves nothing");
+      assert.equal(readMemory(dirs, "done/2026-10.md").isError, undefined);
+      assert.match(readMemory(dirs, "done/2026-10.md").content[0].text, /Chen got the on-call swap/);
+      fs.writeFileSync(path.join(dir, "secret.md"), "outside\n");
+      for (const f of ["../secret.md", "done/../../secret.md", "done/../../secret"]) {
+        const r = readMemory(dirs, f);
+        assert.ok(r.isError || !/outside/.test(r.content[0].text), `${f} read outside memory`);
+      }
+    },
+  ],
+  [
+    "query: read_memory with a query on the 26-week people.md returns the header and only that person's lines",
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-query-"));
+      temps.push(dir);
+      const dirs = { shared: dir, bot: dir };
+      const people = scenarios.find((s) => s.id === 25)!.memory!["people.md"];
+      fs.writeFileSync(path.join(dir, "people.md"), "# People: who's who and how to reach them\n" + people);
+      const header = "# People: who's who and how to reach them";
+      assert.equal(readMemory(dirs, "people.md", "tomas").content[0].text, `${header}\n${people.split("\n").find((l) => /Tomas Reyes/.test(l))}`);
+      assert.equal(readMemory(dirs, "people.md", "Ravi").content[0].text, header);
+    },
+  ],
   [
     "me.md gate: remember and edit_memory on Me.md write nothing and make a card; Approve applies, Discard doesn't and refuses the same change again",
     async () => {

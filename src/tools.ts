@@ -169,7 +169,9 @@ const fileName = z.string().describe("memory file, e.g. people.md");
 export type Dirs = { shared: string; bot: string };
 const sharedFiles = new Set(["me.md", "people.md"]);
 // The file's name as stored: shared names compared without case, so "Me.md" is me.md.
+const archive = /^done\/\d{4}-\d{2}(\.md)?$/i; // done/YYYY-MM.md: done.md's older lines, by month
 const memoryName = (file: string) => {
+  if (archive.test(file)) return file.replace(/(\.md)?$/i, ".md").toLowerCase();
   const name = path.basename(/\.md$/i.test(file) ? file : `${file}.md`);
   return sharedFiles.has(name.toLowerCase()) ? name.toLowerCase() : name;
 };
@@ -177,7 +179,10 @@ export const memoryPath = (d: Dirs, file: string) => {
   const name = memoryName(file);
   return path.join(sharedFiles.has(name) ? d.shared : d.bot, name);
 };
-const botFiles = (d: Dirs) => (fs.existsSync(d.bot) ? fs.readdirSync(d.bot).filter((f) => f.endsWith(".md") && !sharedFiles.has(f.toLowerCase())) : []);
+const botFiles = (d: Dirs) => [
+  ...(fs.existsSync(d.bot) ? fs.readdirSync(d.bot).filter((f) => f.endsWith(".md") && !sharedFiles.has(f.toLowerCase())) : []),
+  ...(fs.existsSync(path.join(d.bot, "done")) ? fs.readdirSync(path.join(d.bot, "done")).map((f) => `done/${f}`).filter((f) => archive.test(f)) : []),
+];
 const memoryNames = (d: Dirs) => [...[...sharedFiles].filter((f) => fs.existsSync(path.join(d.shared, f))), ...botFiles(d)].sort();
 
 // One lock for every memory write, in the shared folder, held across the whole read-change-write: two
@@ -256,12 +261,44 @@ export function memoryServer(dirs: Dirs, mode: string, emit: Emit, touched: Set<
     ),
   ];
   tools.push(
-    tool("read_memory", "Read a memory file listed in the index.", { file: fileName }, async ({ file }) => {
-      const p = memoryPath(dirs, file);
-      return fs.existsSync(p) ? text(fs.readFileSync(p, "utf8")) : fail(`no memory file ${path.basename(p)}`);
-    }),
+    tool(
+      "read_memory",
+      "Read a memory file listed in the index. With `query`, you get only its lines that contain it (any case) and the file's first line: for one person or topic in a big file.",
+      { file: fileName, query: z.string().optional().describe("e.g. a name: Tomas") },
+      async ({ file, query }) => readMemory(dirs, file, query),
+    ),
   );
   return createSdkMcpServer({ name: "memory", alwaysLoad: true, tools });
+}
+
+export function readMemory(d: Dirs, file: string, query?: string) {
+  const p = memoryPath(d, file);
+  if (!fs.existsSync(p)) return fail(`no memory file ${memoryName(file)}`);
+  const body = fs.readFileSync(p, "utf8");
+  if (!query) return text(body);
+  const [head, ...lines] = body.trimEnd().split("\n");
+  return text([head, ...lines.filter((l) => l.toLowerCase().includes(query.toLowerCase()))].join("\n"));
+}
+
+// done.md keeps the last 30 days; an older line moves to done/YYYY-MM.md by its date. Rolling, not by
+// calendar month, so a re-check on the 1st still sees yesterday's closures. A line without a date stays.
+export async function rollDone(d: Dirs, now: number, tz: string) {
+  const from = localDate(now - 30 * 86_400_000, tz);
+  await locked(d, () => {
+    const p = path.join(d.bot, "done.md");
+    if (!fs.existsSync(p)) return;
+    const [head, ...lines] = fs.readFileSync(p, "utf8").trimEnd().split("\n");
+    const month = (l: string) => l.match(/^- (\d{4}-\d\d)-\d\d:/)?.[1];
+    const old = (l: string) => !!month(l) && l.slice(2, 12) < from;
+    if (!lines.some(old)) return;
+    fs.mkdirSync(path.join(d.bot, "done"), { recursive: true });
+    for (const m of new Set(lines.filter(old).map(month))) {
+      const f = path.join(d.bot, "done", `${m}.md`);
+      const body = fs.existsSync(f) ? fs.readFileSync(f, "utf8") : `# Done in ${m}: closed loops archived from done.md\n`;
+      writeMemory(f, body + lines.filter((l) => old(l) && month(l) === m).join("\n") + "\n");
+    }
+    writeMemory(p, [head, ...lines.filter((l) => !old(l))].join("\n") + "\n");
+  });
 }
 
 // Progress: one file per unfinished item (a draft waiting to be sent, a half-done task) in progress/.
@@ -397,7 +434,7 @@ export function ensureMemory(d: Dirs) {
 }
 
 // Archive files are never pushed: they only grow, and are read on demand.
-const archives = new Set(["done.md"]);
+const archives = (f: string) => f === "done.md" || f.startsWith("done/");
 
 // What goes in <known>: everything but archives (push), an index (pull), or me.md plus an index (hybrid).
 export function knownBlock(d: Dirs, mode: string) {
@@ -409,7 +446,7 @@ export function knownBlock(d: Dirs, mode: string) {
         list.map((f) => `- ${f}: ${read(f).split("\n")[0].replace(/^#\s*/, "")}`).join("\n")
       : "";
   const full = (list: string[]) => list.map((f) => `<file name="${f}">\n${read(f)}\n</file>`).join("\n");
-  const pushed = mode === "push" ? files.filter((f) => !archives.has(f)) : mode === "hybrid" ? ["me.md"] : [];
+  const pushed = mode === "push" ? files.filter((f) => !archives(f)) : mode === "hybrid" ? ["me.md"] : [];
   return [full(pushed), index(files.filter((f) => !pushed.includes(f)))].filter(Boolean).join("\n");
 }
 

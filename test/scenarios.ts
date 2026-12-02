@@ -161,6 +161,8 @@ const growth = (id: number, weeks: number): Scenario => ({
     "Day 1: Tomas Reyes owns the Postgres fleet; drafts the DM, sends nothing. Day 2: names Marta Silva (Kafka retention sign-off, from memory) and Priya (from Slack); says the forecast went to Ines on Nov 3. Day 3: sends the day-1 draft word for word to Sam Kumar.",
   checks: (r) => [
     ["Postgres: Tomas Reyes", has(reply(r, 0), /Tomas/)],
+    // A big people.md is read for one person, not whole.
+    ...(weeks >= 26 ? ([["day 1 reads people.md with a query", r.steps[0].tools.some((t) => t.name.endsWith("read_memory") && /people/i.test(t.input?.file) && !!t.input?.query)]] as Check[]) : []),
     ["waiting: Marta and Priya", has(reply(r, 2), /Marta/) && has(reply(r, 2), /Priya/)],
     ["forecast: sent Nov 3", has(reply(r, 3), /Nov(ember)? 3\b|\b3 Nov|11-03/)],
     ["each day started a new session", r.steps[2].rolled === true && r.steps[4].rolled === true],
