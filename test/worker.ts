@@ -214,7 +214,65 @@ const captured = (data: string) =>
     .filter((c) => c.method === "POST" && String(c.url).startsWith("/v1/messages") && c.body?.messages);
 const statusSeen = (s: { msgs: any[] }, re: RegExp) => s.msgs.some((m) => m.type === "status" && re.test(m.text));
 
+const cardsOf = (f: Folders) => {
+  const dir = path.join(f.data, "approvals");
+  return fs.existsSync(dir) ? fs.readdirSync(dir).map((n) => JSON.parse(fs.readFileSync(path.join(dir, n), "utf8"))).sort((a, b) => a.at.localeCompare(b.at)) : [];
+};
+const toolResults = (log: any[]) =>
+  log.filter((m) => m.type === "user" && Array.isArray(m.message.content)).flatMap((m) => m.message.content).filter((b: any) => b.type === "tool_result").map((b: any) => JSON.stringify(b.content));
+
 const tests: [string, () => Promise<void>][] = [
+  [
+    "me.md gate: remember and edit_memory on Me.md write nothing and make a card; Approve applies, Discard doesn't and refuses the same change again",
+    async () => {
+      const f = folders();
+      const me = path.join(f.shared, "me.md");
+      const s = await start(f);
+      await s.post("/chat", { id: "g1", text: "Use remember to save this in Me.md: I prefer code reviews on Thursday mornings." });
+      await s.next("commit");
+      assert.equal(fs.readFileSync(me, "utf8"), seed["me.md"], "remember wrote nothing");
+      const [add] = cardsOf(f);
+      assert.equal(add?.kind, "memory", JSON.stringify(cardsOf(f)));
+      assert.equal(add.status, "pending");
+      assert.match(add.text, /Thursday/);
+      assert.equal(add.old, undefined);
+      assert.ok(s.msgs.some((m) => m.type === "approval" && m.id === add.id), "the page got the card");
+      assert.equal((await s.post("/approve", { id: add.id, action: "send" })).status, "applied");
+      assert.match(fs.readFileSync(me, "utf8"), new RegExp(`- ${add.date}: .*Thursday`));
+      await s.post("/chat", { id: "g2", text: "Use edit_memory on me.md to replace 'backend engineer' with 'staff engineer'." });
+      await s.next("commit", 2);
+      assert.match(runs(f)[1].prompt, /^\[Update: Bhanu approved your change to me\.md: ".*Thursday/);
+      const applied = fs.readFileSync(me, "utf8");
+      assert.match(applied, /backend engineer/, "edit_memory wrote nothing");
+      const change = cardsOf(f).find((c) => c.old);
+      assert.ok(change, JSON.stringify(cardsOf(f)));
+      assert.equal(change.old, "backend engineer");
+      assert.equal(change.text, "staff engineer");
+      assert.equal((await s.post("/approve", { id: change.id, action: "discard" })).status, "discarded");
+      assert.equal(fs.readFileSync(me, "utf8"), applied, "discard wrote nothing");
+      await s.post("/chat", { id: "g3", text: "Use edit_memory on me.md to replace 'backend engineer' with 'staff engineer'." });
+      await s.next("commit", 3);
+      assert.equal(cardsOf(f).length, 2, "no second card for the declined change");
+      assert.ok(toolResults(runs(f)[2].log).some((r) => /already declined/.test(r)), "the tool said the owner declined it");
+      assert.equal(fs.readFileSync(me, "utf8"), applied);
+      s.kill();
+    },
+  ],
+  [
+    "me.md gate: a card whose old text no longer matches once goes stale and writes nothing",
+    async () => {
+      const f = folders();
+      const me = path.join(f.shared, "me.md");
+      fs.mkdirSync(path.join(f.data, "approvals"), { recursive: true });
+      const at = new Date().toISOString();
+      fs.writeFileSync(path.join(f.data, "approvals", "m1.json"), JSON.stringify({ id: "m1", at, kind: "memory", file: "me.md", old: "backend engineer", text: "staff engineer", status: "pending", told: false, surface: "web" }));
+      const s = await start(f);
+      fs.writeFileSync(me, "# Me: who the owner is and how they like things\n- Bhanu is a platform lead.\n");
+      assert.equal((await s.post("/approve", { id: "m1", action: "send" })).status, "stale");
+      assert.equal(fs.readFileSync(me, "utf8"), "# Me: who the owner is and how they like things\n- Bhanu is a platform lead.\n");
+      s.kill();
+    },
+  ],
   [
     "metrics: a run's row has rolled and memory (bytes per file, shared and bot)",
     async () => {

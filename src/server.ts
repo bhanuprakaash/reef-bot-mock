@@ -14,7 +14,7 @@ const bot = loadBot(botDir);
 const memoryDir = process.env.BOT_MEMORY_DIR ?? path.join(botDir, "memory");
 const sharedDir = process.env.SHARED_MEMORY_DIR ?? path.join(root, "memory");
 ensureMemory({ shared: sharedDir, bot: memoryDir });
-const store = { dir: path.join(dataDir, "approvals"), memoryDir, owner: bot.owner };
+const store = { dir: path.join(dataDir, "approvals"), memoryDir, sharedDir, owner: bot.owner };
 const memoryMode: string = process.env.MEMORY ?? bot.memoryMode;
 const runsFile = path.join(dataDir, "runs.jsonl");
 fs.mkdirSync(dataDir, { recursive: true });
@@ -202,6 +202,11 @@ async function run(runId: string, rows: Row[]) {
       approve: (id, tool, input) => {
         cards.create(store, id, input);
         emit({ type: "approval", id, tool, input });
+      },
+      propose: (id, change) => {
+        const refused = cards.proposeMemory(store, id, change);
+        if (!refused) emit({ type: "approval", id, tool: "edit_memory", input: change });
+        return refused;
       },
     });
     // total_cost_usd is the session's running total: subtract only when the session was resumed.
@@ -440,8 +445,8 @@ http
     }
     if (req.method === "POST" && req.url === "/approve") {
       const { id, action, text } = await readBody(req);
-      const card = cards.answer(store, id, { send: action !== "discard", text: action === "edit" ? text : undefined }, (c, body) =>
-        postMessage(slack!, bot.owner, c.channel, body, c.reply_to),
+      const card = await cards.answer(store, id, { send: action !== "discard", text: action === "edit" ? text : undefined }, (c, body) =>
+        postMessage(slack!, bot.owner, c.channel!, body, c.reply_to),
       );
       if (card) broadcast({ type: "card_updated", card });
       return json(res, card ?? null, card ? 200 : 404);

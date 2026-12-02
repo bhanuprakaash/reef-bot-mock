@@ -1,17 +1,21 @@
-// Approval cards: one JSON record per send the bot proposed, kept on disk until the owner answers, so
-// a run ends at the card and the click (not the run) does the send. Records are per bot, not per chat.
+// Approval cards: one JSON record per send or me.md change the bot proposed, kept on disk until the owner
+// answers, so a run ends at the card and the click (not the run) does it. Records are per bot, not per chat.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { dropSentDraft, matchingDrafts, progressFile } from "./tools.ts";
+import { dropSentDraft, locked, matchingDrafts, memoryPath, progressFile, writeMemory } from "./tools.ts";
 
-export type Status = "pending" | "answered" | "sent" | "discarded" | "stale" | "replaced" | "maybe_sent";
+export type Status = "pending" | "answered" | "sent" | "applied" | "discarded" | "stale" | "replaced" | "maybe_sent";
 export type Card = {
-  id: string; // the send's tool_use_id
+  id: string; // the tool_use_id
   at: string;
-  channel: string;
+  kind?: "send" | "memory"; // none: a send, from before memory cards
+  channel?: string; // a send's
+  file?: string; // a memory change's: me.md
+  old?: string; // the text an edit replaces; none: a new line, appended
+  date?: string; // a new line's date, the owner's, when it was proposed
   reply_to?: string;
-  text: string; // as the bot proposed it
+  text: string; // as the bot proposed it: the message, or the new text
   draft?: { id: string; hash: string }; // the progress/ item this text came from, as it was when the card was shown
   status: Status;
   final?: string; // what was posted, when the owner edited it
@@ -19,7 +23,7 @@ export type Card = {
   told: boolean; // the bot has heard how it ended
   surface: string; // where it was shown; any open surface can answer it
 };
-export type Store = { dir: string; memoryDir: string; owner: string };
+export type Store = { dir: string; memoryDir: string; sharedDir: string; owner: string };
 export type Post = (card: Card, text: string) => unknown;
 
 const file = (s: Store, id: string) => path.join(s.dir, `${path.basename(id)}.json`);
@@ -35,7 +39,16 @@ export const list = (s: Store): Card[] =>
     : [];
 
 const hash = (p: string) => (fs.existsSync(p) ? crypto.createHash("sha1").update(fs.readFileSync(p)).digest("hex") : "");
-const channelOf = (c: string) => c.replace(/^#/, "");
+const channelOf = (c?: string) => c?.replace(/^#/, "");
+const same = (a = "", b = "") => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
+
+// A change to me.md, the owner's own file: nothing is written until they approve. Returns why it can't be
+// proposed, or nothing once the card is made.
+export function proposeMemory(s: Store, id: string, change: { file: string; old?: string; text: string; date: string }) {
+  if (list(s).some((c) => c.kind === "memory" && c.status === "discarded" && same(c.old, change.old) && same(c.text, change.text)))
+    return `${s.owner} already declined this change to ${change.file}; don't propose it again.`;
+  write(s, { id, at: new Date().toISOString(), kind: "memory", ...change, status: "pending", told: false, surface: "web" });
+}
 
 export function create(s: Store, id: string, input: Record<string, unknown>) {
   const card: Card = {
@@ -51,16 +64,32 @@ export function create(s: Store, id: string, input: Record<string, unknown>) {
   const [draft] = matchingDrafts(s.memoryDir, card.text);
   if (draft) card.draft = { id: draft, hash: hash(progressFile(s.memoryDir, draft)) };
   for (const old of list(s))
-    if (old.status === "pending" && channelOf(old.channel) === channelOf(card.channel) && old.reply_to === card.reply_to)
+    if (old.status === "pending" && old.kind !== "memory" && channelOf(old.channel) === channelOf(card.channel) && old.reply_to === card.reply_to)
       write(s, { ...old, status: "replaced", told: false });
   write(s, card);
   return card;
 }
 
 // Idempotent: a card that is no longer pending comes back unchanged and posts nothing.
-export function answer(s: Store, id: string, a: { send: boolean; text?: string }, post: Post) {
+export async function answer(s: Store, id: string, a: { send: boolean; text?: string }, post: Post) {
   let card = get(s, id);
   if (!card || card.status !== "pending") return card;
+  if (card.kind === "memory") {
+    const c = card;
+    const p = memoryPath({ shared: s.sharedDir, bot: s.memoryDir }, c.file!);
+    const final = a.text ?? c.text;
+    // Applied here, with no model call. An edit whose `old` no longer matches once is stale: me.md changed since.
+    card = await locked({ shared: s.sharedDir, bot: s.memoryDir }, (): Card => {
+      if (!a.send) return { ...c, status: "discarded", told: false };
+      const body = fs.existsSync(p) ? fs.readFileSync(p, "utf8") : "# Me: who the owner is and how they like things\n";
+      if (c.old === undefined) writeMemory(p, `${body}- ${c.date}: ${final.replace(/^- /, "")}\n`);
+      else if (body.split(c.old).length !== 2) return { ...c, status: "stale", told: false };
+      else writeMemory(p, body.replace(c.old, final).replace(/\n\n+/g, "\n"));
+      return { ...c, status: "applied", final, told: false };
+    });
+    write(s, card);
+    return card;
+  }
   const draftPath = card.draft && progressFile(s.memoryDir, card.draft.id);
   if (card.draft && hash(draftPath!) !== card.draft.hash) card = { ...card, status: "stale", told: false };
   else if (!a.send) {
@@ -87,15 +116,22 @@ const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}...` : t
 
 export function pendingBlock(s: Store) {
   const cards = list(s).filter((c) => c.status === "pending");
+  const what = (c: Card) => (c.kind === "memory" ? `change ${c.file}${c.old ? ` ("${clip(c.old, 40)}")` : ""} to` : `send to ${c.channel}:`);
   return cards.length
     ? "\n<cards>\nWaiting for an answer: don't propose these again.\n" +
-        cards.map((c) => `- card waiting for ${s.owner}'s answer since ${c.at.slice(0, 10)}: send to ${c.channel}: "${clip(c.text, 80)}"`).join("\n") +
+        cards.map((c) => `- card waiting for ${s.owner}'s answer since ${c.at.slice(0, 10)}: ${what(c)} "${clip(c.text, 80)}"`).join("\n") +
         "\n</cards>"
     : "";
 }
 
 const outcome = (s: Store, c: Card) =>
-  ({
+  c.kind === "memory"
+    ? {
+        applied: c.final !== c.text ? `${s.owner} edited and approved your change to ${c.file}: "${c.final}"` : `${s.owner} approved your change to ${c.file}: "${c.text}"`,
+        discarded: `${s.owner} discarded your change to ${c.file}: "${c.text}"`,
+        stale: `your change to ${c.file} was stale (the file changed since), nothing written`,
+      }[c.status as "applied"]
+    : ({
     sent: c.final !== c.text
       ? `${s.owner} edited and sent your message to ${c.channel}: "${c.final}"`
       : `${s.owner} sent your message to ${c.channel}: "${c.text}"`,

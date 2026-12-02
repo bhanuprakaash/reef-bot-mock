@@ -217,7 +217,7 @@ export const writeMemory = (p: string, body: string) => {
 
 // Ends every memory write's result. The answer used to go missing right here: worked out before the
 // save, then a final message that only reported the save (testing.md, "hidden answer").
-const unseen = " The owner hasn't seen anything from this turn yet: the answer to what they asked still goes in your final message, in full.";
+export const unseen = " The owner hasn't seen anything from this turn yet: the answer to what they asked still goes in your final message, in full.";
 
 export function memoryServer(dirs: Dirs, mode: string, emit: Emit, touched: Set<string>, tz: string) {
   const tools = [

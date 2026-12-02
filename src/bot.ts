@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { findChannel, gmailServer, knownBlock, memoryFiles, memoryServer, progressBlock, progressServer, slackServer, type Gmail, type Slack } from "./tools.ts";
+import { findChannel, gmailServer, knownBlock, memoryFiles, memoryPath, memoryServer, progressBlock, progressServer, slackServer, unseen, type Gmail, type Slack } from "./tools.ts";
 
 export type Bot = {
   name: string;
@@ -17,6 +17,8 @@ export type Bot = {
 export type Routine = { name: string; schedule: string; prompt: string; target?: string }; // schedule: "daily 08:30", "weekdays 09:00", "every 30m"
 export type Emit = (e: Record<string, unknown>) => void;
 export type Approve = (id: string, tool: string, input: Record<string, unknown>) => void; // shows the owner a card; the click does the send
+// A me.md change as a card; returns why it can't be proposed (the owner declined the same one), or nothing.
+export type Propose = (id: string, change: { file: string; old?: string; text: string; date: string }) => string | undefined;
 
 const root = path.join(import.meta.dirname, "..");
 // Outside any repo: the SDK's environment block names this folder and its git state.
@@ -149,6 +151,7 @@ export type Turn = {
   pending: string; // cards waiting for the owner, for <known>
   emit: Emit;
   approve: Approve;
+  propose: Propose;
   signal?: AbortSignal;
   // "5m" for a run nobody resumes (a routine, a follow-up): a 1-hour cache write costs more and no later
   // run reads it. Default "1h", the SDK's.
@@ -225,6 +228,26 @@ export async function runTurn(t: Turn) {
       canUseTool: async (name, input, { toolUseID }) => {
         if (real && name.startsWith("mcp__slack__") && !slackReads.has(name))
           return { behavior: "deny", message: "Slack is read-only in this test." };
+        // me.md is the owner's own: a write to it becomes a card they approve, applied by the click.
+        const me = memoryPath(dirs, "me.md");
+        if (/^mcp__memory__(remember|edit_memory)$/.test(name) && memoryPath(dirs, String(input.file ?? "")) === me) {
+          const edit = name.endsWith("edit_memory");
+          if (edit) {
+            const count = (fs.existsSync(me) ? fs.readFileSync(me, "utf8") : "").split(String(input.old)).length - 1;
+            if (count !== 1) return { behavior: "deny", message: `"old" matched ${count} times in me.md; it must match exactly once` };
+          }
+          const refused = t.propose(toolUseID, {
+            file: "me.md",
+            ...(edit ? { old: String(input.old) } : {}),
+            text: String(edit ? input.new : input.line).replace(/^- /, ""),
+            date: localDate(now, t.bot.timezone),
+          });
+          if (refused) return { behavior: "deny", message: refused };
+          return {
+            behavior: "deny",
+            message: `Proposed, not written yet: me.md is ${t.bot.owner}'s own, so a change to it is a card they approve, and it's applied when they do. Don't retry.${unseen}`,
+          };
+        }
         if (!needsApproval.has(name)) return { behavior: "allow", updatedInput: input };
         // A card is only for a send that can go: the owner shouldn't approve one that then fails.
         if (!real && !findChannel(t.slack!, String(input.channel)))

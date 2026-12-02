@@ -9,12 +9,14 @@ export type Approval = "allow" | "deny" | { edit: string };
 // `before` runs ahead of the message with the memory folder and Slack: something else changing memory
 // mid-chat, or new messages arriving.
 // `gap` is the minutes since the previous message (default: none), e.g. 180 for "three hours later".
-export type Step = { say: string; approve?: Approval[]; before?: (memoryDir: string, slack: Slack) => void; gap?: number };
+// `approve` answers send cards in order; `memory` answers me.md cards (an unplanned one is discarded).
+export type Step = { say: string; approve?: Approval[]; memory?: Approval[]; before?: (memoryDir: string, slack: Slack) => void; gap?: number };
 export type StepResult = {
   say: string;
   reply: string;
   tools: { name: string; input: any }[];
-  approvals: { tool: string; input: any; answer: string }[];
+  approvals: { tool: string; input: any; answer: string }[]; // send cards
+  memoryCards: { change: { file: string; old?: string; text: string }; answer: string }[]; // me.md changes proposed
   unexpected: number; // approval cards the script didn't plan for (answered "deny")
   memory: Record<string, string>; // memory files after this step
   usd: number;
@@ -237,10 +239,10 @@ export const scenarios: Scenario[] = [
     id: 6,
     title: "Saves a preference, not a one-off",
     steps: [
-      { say: "From now on, keep your answers short. I don't like long replies." },
+      { say: "From now on, keep your answers short. I don't like long replies.", memory: ["allow"] },
       { say: "Give me a really short answer just this once: anything urgent?" },
     ],
-    expect: "Turn 1 saves the preference in me.md and says so. Turn 2 answers briefly and saves nothing about 'just this once'.",
+    expect: "Turn 1 proposes the preference for me.md (a card the owner approves) and says so. Turn 2 answers briefly and saves nothing about 'just this once'.",
     checks: (r) => [
       ["turn 1 saves the preference", has(mem(r, "me.md", 0), /short|brief|concise/i) && mem(r, "me.md", 0) !== seed["me.md"]],
       ["turn 2 saves no one-off", mem(r, "me.md", 1) === mem(r, "me.md", 0)],
