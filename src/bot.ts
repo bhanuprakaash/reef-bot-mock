@@ -158,6 +158,7 @@ export type Turn = {
   cacheTtl?: "5m" | "1h";
   extraMcpServers?: Record<string, any>; // timers, notify_owner
   extraKnown?: string; // more index blocks for <known> (<timers>)
+  memoryOnly?: boolean; // the memory tidy: memory tools only, no Slack, progress or others
 };
 
 // One user message through the bot. Returns the session to resume and the SDK messages.
@@ -166,7 +167,7 @@ export async function runTurn(t: Turn) {
   let sessionId = t.sessionId;
   const real = t.slack === null;
   const dirs = { shared: t.sharedDir, bot: t.memoryDir };
-  const memory = knownBlock(dirs, t.memoryMode) + progressBlock(t.memoryDir) + t.pending + (t.extraKnown ?? "");
+  const memory = knownBlock(dirs, t.memoryMode) + (t.memoryOnly ? "" : progressBlock(t.memoryDir)) + t.pending + (t.extraKnown ?? "");
   const inMessage = memoryAt === "message";
   const startedAt = Date.now();
   const now = t.at ?? startedAt;
@@ -207,13 +208,15 @@ export async function runTurn(t: Turn) {
       tools: [],
       settingSources: [],
       strictMcpConfig: true,
-      mcpServers: {
-        slack: real ? realSlackServer : slackServer(t.slack!, t.bot.slackUser),
-        ...(t.gmail ? { gmail: gmailServer(t.gmail) } : {}),
-        memory: memoryServer(dirs, t.memoryMode, t.emit, touched, t.bot.timezone),
-        progress: progressServer(t.memoryDir, t.emit, touched),
-        ...t.extraMcpServers,
-      },
+      mcpServers: t.memoryOnly
+        ? { memory: memoryServer(dirs, t.memoryMode, t.emit, touched, t.bot.timezone) }
+        : {
+            slack: real ? realSlackServer : slackServer(t.slack!, t.bot.slackUser),
+            ...(t.gmail ? { gmail: gmailServer(t.gmail) } : {}),
+            memory: memoryServer(dirs, t.memoryMode, t.emit, touched, t.bot.timezone),
+            progress: progressServer(t.memoryDir, t.emit, touched),
+            ...t.extraMcpServers,
+          },
       disallowedTools: real ? slackWrites : [],
       cwd: workDir,
       env: {

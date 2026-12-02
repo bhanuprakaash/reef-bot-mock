@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { interval, loadBot, localDate, nextSlot, runTurn, stamp, type Emit } from "./bot.ts";
 import * as cards from "./approvals.ts";
-import { ensureMemory, loadGmail, loadSlack, notifyServer, postMessage, timersBlock, timersServer, type Staged } from "./tools.ts";
+import { ensureMemory, loadGmail, loadSlack, meDuplicates, notifyServer, postMessage, saveTidyHashes, tidyChanged, tidyCode, timersBlock, timersServer, type Staged } from "./tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
 const botDir = process.env.BOT_DIR ?? path.join(root, "bots", process.env.BOT ?? "catchup");
@@ -45,7 +45,8 @@ db.exec(`CREATE TABLE IF NOT EXISTS timers (
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, prompt TEXT NOT NULL, schedule TEXT,
   target TEXT DEFAULT 'web', next_run_at INTEGER, enabled INTEGER DEFAULT 1, created_at INTEGER NOT NULL, last_run_at INTEGER
 )`);
-type Timer = { id: string; kind: "routine" | "followup"; name: string; prompt: string; schedule: string | null; target: string; next_run_at: number; enabled: number };
+const tidySchedule = "daily 03:00";
+type Timer = { id: string; kind: "routine" | "followup" | "system"; name: string; prompt: string; schedule: string | null; target: string; next_run_at: number; enabled: number };
 {
   const now = Date.now();
   const ids = new Set<string>();
@@ -63,6 +64,10 @@ type Timer = { id: string; kind: "routine" | "followup"; name: string; prompt: s
   }
   for (const { id } of db.prepare("SELECT id FROM timers WHERE kind = 'routine' AND enabled = 1").all() as { id: string }[])
     if (!ids.has(id)) db.prepare("UPDATE timers SET enabled = 0 WHERE id = ?").run(id);
+  // The platform's own timer, not the owner's (not in bot.json, hidden from list_timers): the daily memory tidy.
+  db.prepare(
+    "INSERT OR IGNORE INTO timers (id, kind, name, prompt, schedule, target, next_run_at, enabled, created_at) VALUES ('system:tidy-memory', 'system', 'tidy-memory', '', ?, 'web', ?, 1, ?)",
+  ).run(tidySchedule, nextSlot(tidySchedule, now, bot.timezone), now);
 }
 if (process.env.FRESH) db.exec("DELETE FROM events; DELETE FROM outbox");
 // Left "running" by a server that died: run again, or give up after 3 tries.
@@ -154,6 +159,7 @@ async function run(runId: string, rows: Row[]) {
   const abort = new AbortController();
   current = { runId, abort };
   const timer: TimerPayload | undefined = rows[0].source === "timer" ? JSON.parse(rows[0].payload) : undefined;
+  if (timer?.kind === "system") return tidy(runId, abort);
   const label = timer ? `${timer.kind === "routine" ? "Routine" : "Follow-up"} "${timer.name}"` : undefined;
   broadcast({ type: "run_start", run_id: runId, events: rows.map((r) => r.id), ...(label ? { label } : {}) });
   const started = Date.now();
@@ -258,6 +264,78 @@ async function run(runId: string, rows: Row[]) {
   deliver({ run_id: runId, reply: committed.text, target: timer?.target ?? "web", ...committed.meta });
 }
 
+// The daily memory tidy. The code pass runs every time; the model only when a tidied file changed since
+// the last tidy, with memory tools only. Nothing reaches the owner but a me.md card; no outbox row.
+async function tidy(runId: string, abort: AbortController) {
+  broadcast({ type: "run_start", run_id: runId, label: "Memory tidy" });
+  const dirs = { shared: sharedDir, bot: memoryDir };
+  const prompt = (files: string[]) =>
+    tidyPrompt.replaceAll("{owner}", bot.owner).replace("{files}", files.join(", "));
+  try {
+    const files = tidyChanged(dirs);
+    await tidyCode(dirs, Date.now(), bot.timezone);
+    const repeated = meDuplicates(dirs);
+    if (repeated && !cards.proposeMemory(store, `tidy-${runId}`, { file: "me.md", ...repeated, date: localDate(Date.now(), bot.timezone) }))
+      broadcast({ type: "approval", id: `tidy-${runId}`, tool: "edit_memory", input: { file: "me.md", ...repeated } });
+    let log: any[] = [];
+    let usd = 0;
+    if (files.length) {
+      const turn = await runTurn({
+        bot, botDir, memoryDir, sharedDir, memoryMode, slack, memoryOnly: true,
+        prompt: prompt(files),
+        pending: cards.pendingBlock(store),
+        emit: (e) => e.type !== "text" && e.type !== "update" && broadcast(e.type === "tool" ? { type: "status", text: sentence(String(e.name), e.input) } : e),
+        signal: abort.signal,
+        cacheTtl: "5m",
+        approve: () => {},
+        propose: (id, change) => {
+          const refused = cards.proposeMemory(store, id, change);
+          if (!refused) broadcast({ type: "approval", id, tool: "edit_memory", input: change });
+          return refused;
+        },
+      });
+      log = turn.log;
+      usd = turn.result?.total_cost_usd ?? 0;
+      if (abort.signal.aborted) throw new Error("stopped");
+      if (turn.result?.subtype !== "success" || turn.result.is_error) throw new Error(turn.result?.result || turn.result?.subtype || "no result");
+    }
+    await saveTidyHashes(dirs);
+    const memory = { shared: bytes(sharedDir), bot: bytes(memoryDir) };
+    fs.appendFileSync(runsFile, JSON.stringify({ at: new Date().toISOString(), run_id: runId, source: "timer", label: "Memory tidy", tidy: { files }, prompt: files.length ? prompt(files) : "", memoryMode, model: bot.model, usd, rolled: false, memory, log }) + "\n");
+    db.prepare("UPDATE events SET status = 'done', updated_at = ? WHERE run_id = ?").run(Date.now(), runId);
+    broadcast({ type: "run_end", run_id: runId });
+  } catch (err) {
+    const error = abort.signal.aborted ? "stopped" : err instanceof Error ? err.message : String(err);
+    db.prepare("UPDATE events SET status = 'failed', error = ?, updated_at = ? WHERE run_id = ? AND status = 'running'").run(error, Date.now(), runId);
+    broadcast({ type: "failed", run_id: runId, error });
+  } finally {
+    current = undefined;
+  }
+}
+
+// Built by code, judged on the tidy held-out set (test/worker.ts), not on the tests it was written with.
+const tidyPrompt = `[Memory tidy. {owner} isn't in the chat and nothing you write is shown to them: the result of this
+run is the files themselves.]
+
+Tidy these memory files: {files}. Read each before changing it.
+
+Every later run reads these files, so each line should say one thing, once, in the fewest words that
+keep it useful.
+
+- Merge lines that say the same thing into one. Keep the newest fact, and the earliest date of a
+  promise or request: the wait is counted from it.
+- Where a line copies something that can be looked up again (a message, a thread), keep what it is,
+  who, by when, and its link.
+- people.md holds one line per person: \`- Full name: role or team; how to reach them; what they
+  own.\` When two lines disagree, the later date wins. Remove a temporary note whose end date has
+  passed. Two people who share a name stay two lines.
+- Change wording, not meaning. Every open promise, name, date, link and \`[stale …]\` mark stays. You
+  can't check Slack in this run, so don't decide that something is finished.
+- me.md is {owner}'s own: a change there becomes a proposal they approve. Propose one only for a
+  repeated line or two lines that contradict each other.
+
+A file that is already tidy is left as it is.`;
+
 const bytes = (dir: string) =>
   Object.fromEntries((fs.readdirSync(dir, { recursive: true }) as string[]).filter((f) => f.endsWith(".md")).sort().map((f) => [f, fs.statSync(path.join(dir, f)).size]));
 
@@ -330,7 +408,7 @@ function deliver(row: { run_id: string; reply: string; target: string } & Record
 
 // ---- Scheduler -----------------------------------------------------------------------------------
 
-type TimerPayload = { timer_id: string; kind: "routine" | "followup"; name: string; prompt: string; target: string; scheduled_at: number; fired_at: number };
+type TimerPayload = { timer_id: string; kind: "routine" | "followup" | "system"; name: string; prompt: string; target: string; scheduled_at: number; fired_at: number };
 const grace = Number(process.env.TIMER_GRACE_MIN ?? 5) * 60_000;
 
 // Due timers become events, in one transaction with moving each timer on. No backfill: a routine fires

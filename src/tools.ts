@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
@@ -305,6 +306,51 @@ export async function rollDone(d: Dirs, now: number, tz: string) {
   });
 }
 
+// The daily memory tidy's code pass (code owns facts; the model run after it owns wording). A file's hash
+// is kept after each tidy, next to it (.tidy.json), so only a file changed since is given to the model, and
+// a second bot finds shared people.md already tidied.
+const tidied = ["me.md", "people.md", "loops.md", "done.md"];
+const hashOf = (p: string) => (fs.existsSync(p) ? crypto.createHash("sha1").update(fs.readFileSync(p)).digest("hex") : "");
+const hashes = (dir: string): Record<string, string> => (fs.existsSync(path.join(dir, ".tidy.json")) ? JSON.parse(fs.readFileSync(path.join(dir, ".tidy.json"), "utf8")) : {});
+export const tidyChanged = (d: Dirs) => tidied.filter((f) => hashOf(memoryPath(d, f)) !== hashes(path.dirname(memoryPath(d, f)))[f]);
+export const saveTidyHashes = (d: Dirs) =>
+  locked(d, () => {
+    for (const dir of [d.shared, d.bot])
+      writeMemory(path.join(dir, ".tidy.json"), JSON.stringify(Object.fromEntries(tidied.filter((f) => path.dirname(memoryPath(d, f)) === dir).map((f) => [f, hashOf(memoryPath(d, f))]))));
+  });
+
+// me.md's exact repeated lines as one change for a card: code can't write the owner's file, and
+// edit_memory can't name one of two equal lines.
+export function meDuplicates(d: Dirs) {
+  const p = memoryPath(d, "me.md");
+  if (!fs.existsSync(p)) return;
+  const [, ...lines] = fs.readFileSync(p, "utf8").trimEnd().split("\n");
+  const kept = lines.filter((l, i) => !l.trim() || lines.indexOf(l) === i);
+  if (kept.length < lines.length) return { old: lines.join("\n"), text: kept.join("\n") };
+}
+
+// Drops exact duplicate lines (not in me.md: the owner's, changed only by a card), and marks a loop whose
+// date is 15+ days old. Never archives or deletes a loop.
+export async function tidyCode(d: Dirs, now: number, tz: string) {
+  const stale = localDate(now - 15 * 86_400_000, tz);
+  await locked(d, () => {
+    for (const f of ["people.md", "loops.md", "done.md"]) {
+      const p = memoryPath(d, f);
+      if (!fs.existsSync(p)) continue;
+      const before = fs.readFileSync(p, "utf8");
+      let lines = before.trimEnd().split("\n").filter((l, i, all) => !l.trim() || all.indexOf(l) === i);
+      if (f === "loops.md")
+        lines = lines.map((l) => {
+          const date = l.match(/^- (\d{4}-\d\d-\d\d):/)?.[1];
+          return date && date <= stale && !l.includes("[stale") ? `${l} [stale: open since ${date}]` : l;
+        });
+      const after = lines.join("\n") + "\n";
+      if (after !== before) writeMemory(p, after);
+    }
+  });
+  await rollDone(d, now, tz);
+}
+
 // Progress: one file per unfinished item (a draft waiting to be sent, a half-done task) in progress/.
 // Each file's first line says what it is. Every run gets that index; a file is read when needed, so a
 // run's start stays the same size however much is waiting. They live outside the chat because a
@@ -486,7 +532,7 @@ export function timersServer(db: DatabaseSync, tz: string, emit: Emit) {
         },
       ),
       tool("list_timers", "List the owner's routines (read-only) and your follow-ups that haven't run yet.", {}, async () => {
-        const rows = db.prepare("SELECT * FROM timers WHERE enabled = 1 ORDER BY next_run_at").all() as TimerRow[];
+        const rows = db.prepare("SELECT * FROM timers WHERE enabled = 1 AND kind != 'system' ORDER BY next_run_at").all() as TimerRow[];
         return text(
           rows.length
             ? rows.map((t) => `- ${t.id} (${t.kind === "routine" ? `routine, ${t.schedule}` : "follow-up"}) ${t.name}, next ${stamp(t.next_run_at, tz)}: ${t.prompt}`).join("\n")

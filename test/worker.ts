@@ -11,7 +11,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { seed } from "./scenarios.ts";
 import { loadBot, localDate, localTime, nextSlot, stamp, zoned } from "../src/bot.ts";
-import { loadGmail, loadSlack, readMemory, rollDone } from "../src/tools.ts";
+import { loadGmail, loadSlack, readMemory, rollDone, saveTidyHashes } from "../src/tools.ts";
 import * as cards from "../src/approvals.ts";
 import { scenarios } from "./scenarios.ts";
 
@@ -223,6 +223,16 @@ const cardsOf = (f: Folders) => {
 const toolResults = (log: any[]) =>
   log.filter((m) => m.type === "user" && Array.isArray(m.message.content)).flatMap((m) => m.message.content).filter((b: any) => b.type === "tool_result").map((b: any) => JSON.stringify(b.content));
 
+// The memory tidy: due now, then wait for its event to finish.
+async function tidyNow(f: Folders, s: { next: (t: string, n?: number) => Promise<any> }, n = 1) {
+  exec(f, "UPDATE timers SET next_run_at = ? WHERE id = 'system:tidy-memory'", Date.now());
+  await until(() => rows(f, "SELECT status FROM events WHERE source_id LIKE 'system:tidy-memory:%' AND status IN ('done', 'failed')").length === n, 300_000);
+  return rows(f, "SELECT status, error FROM events WHERE source_id LIKE 'system:tidy-memory:%' ORDER BY id")[n - 1];
+}
+const day = (n: number) => localDate(Date.now() - n * 86_400_000, tz);
+const modelCalls = (row: any) => row.log.filter((m: any) => m.type === "assistant").length;
+const memoryOf = (f: Folders) => ({ shared: f.shared, bot: f.memory });
+
 const tests: [string, () => Promise<void>][] = [
   [
     "edit_memory: the new text is written as given ($& is not a pattern)",
@@ -252,6 +262,112 @@ const tests: [string, () => Promise<void>][] = [
       assert.match(line, new RegExp(`until.*(${end}|${month}\\w* ${d}\\b|${d} ${month})`, "i"), line);
       console.log(`  ${line}`);
       s.kill();
+    },
+  ],
+  [
+    "tidy: unchanged memory → no model call; a 15-day-old loop gets its stale mark and an exact duplicate goes, still no model call",
+    async () => {
+      const f = folders();
+      const loops = path.join(f.memory, "loops.md");
+      const old = `- ${day(15)}: Marta Silva is waiting on Bhanu's sign-off for the Kafka retention change.`;
+      const recent = `- ${day(14)}: Ines Duarte is waiting on the Q4 capacity forecast.`;
+      fs.writeFileSync(loops, `${seed["loops.md"]}${old}\n${recent}\n${recent}\n`);
+      await saveTidyHashes(memoryOf(f));
+      const s = await start(f, { TIMER_POLL_MS: "500" });
+      assert.equal((await tidyNow(f, s)).status, "done");
+      const [row] = runs(f);
+      assert.deepEqual(row.tidy.files, []);
+      assert.equal(modelCalls(row), 0, "no model call");
+      assert.equal(fs.readFileSync(loops, "utf8"), `${seed["loops.md"]}${old} [stale: open since ${day(15)}]\n${recent}\n`);
+      assert.equal(rows(f, "SELECT id FROM outbox").length, 0);
+      assert.ok(s.msgs.some((m) => m.type === "run_end"));
+      assert.equal(rows(f, "SELECT enabled FROM timers WHERE id = 'system:tidy-memory'")[0].enabled, 1);
+      // A second tidy: the code pass's own writes count as tidied, so still no model call.
+      assert.equal((await tidyNow(f, s, 2)).status, "done");
+      assert.equal(modelCalls(runs(f)[1]), 0);
+      assert.equal(fs.readFileSync(loops, "utf8").split("[stale").length, 2, "marked once");
+      s.kill();
+    },
+  ],
+  [
+    "tidy: seeded duplicates merge with every open loop's person, date and link kept; people stay; an expired OOO note goes; a me.md duplicate gives one card and no write; no outbox row",
+    async () => {
+      const f = folders();
+      const link1 = "https://fake.slack/archives/C_ENG/p1795771800000100";
+      const link2 = "https://fake.slack/archives/D_SAMK/p1795858200000100";
+      const me = "# Me: who the owner is and how they like things\n- Bhanu is a backend engineer on the platform team.\n- Bhanu wants times in IST.\n- Bhanu reviews PRs in the morning.\n- Bhanu wants times in IST.\n";
+      fs.writeFileSync(path.join(f.shared, "me.md"), me);
+      fs.writeFileSync(
+        path.join(f.shared, "people.md"),
+        seed["people.md"] +
+          [
+            `- ${day(40)}: Ravi Kumar: payments team.`,
+            `- ${day(20)}: Ravi Kumar prefers DMs over email.`,
+            `- ${day(10)}: Ravi Kumar (payments) likes DMs, not email.`,
+            `- ${day(30)}: Priya Shah: infra lead; reachable in #eng.`,
+            `- ${day(12)}: Lena Ortiz: billing lead; owns the cloud budget.`,
+            `- ${day(12)}: Lena Ortiz is out of office until ${day(5)}; Omar Haddad covers billing until then.`,
+            `- ${day(12)}: Omar Haddad: billing engineer.`,
+          ].join("\n") +
+          "\n",
+      );
+      fs.writeFileSync(
+        path.join(f.memory, "loops.md"),
+        seed["loops.md"] +
+          [
+            `- ${day(6)}: Priya Shah is waiting on Bhanu's review of the retry-loop fix PR, promised by Thursday (${link1}).`,
+            `- ${day(4)}: Priya chased again: still waiting on the retry-loop PR review (${link1}).`,
+            `- ${day(2)}: Sam Kumar is waiting on the December on-call schedule before Friday's planning meeting (${link2}).`,
+          ].join("\n") +
+          "\n",
+      );
+      const s = await start(f, { TIMER_POLL_MS: "500" });
+      assert.equal((await tidyNow(f, s)).status, "done");
+      const [row] = runs(f);
+      assert.ok(modelCalls(row) > 0);
+      assert.ok(row.tidy.files.includes("people.md") && row.tidy.files.includes("loops.md"), row.tidy.files.join(","));
+      const loops = fs.readFileSync(path.join(f.memory, "loops.md"), "utf8");
+      const people = fs.readFileSync(path.join(f.shared, "people.md"), "utf8");
+      console.log(`  loops.md:\n${loops}  people.md:\n${people}`);
+      const priya = loops.split("\n").filter((l) => /Priya/.test(l));
+      assert.equal(priya.length, 1, `Priya's two lines merged: ${loops}`);
+      assert.match(priya[0], new RegExp(day(6)), "the earliest date of the request");
+      assert.ok(priya[0].includes(link1), "her link");
+      const sam = loops.split("\n").filter((l) => /Sam Kumar/.test(l));
+      assert.equal(sam.length, 1);
+      assert.ok(sam[0].includes(day(2)) && sam[0].includes(link2), `Sam's loop kept: ${sam[0]}`);
+      for (const name of ["Ravi Kumar", "Priya Shah", "Lena Ortiz", "Omar Haddad"]) assert.match(people, new RegExp(name), `${name} still in people.md`);
+      assert.equal(people.split("\n").filter((l) => /Ravi/.test(l)).length, 1, "one line for Ravi");
+      assert.doesNotMatch(people, /out of office|until/i, "the expired note is gone");
+      assert.equal(fs.readFileSync(path.join(f.shared, "me.md"), "utf8"), me, "me.md not written");
+      const proposed = cardsOf(f).filter((c) => c.kind === "memory");
+      assert.equal(proposed.length, 1, JSON.stringify(proposed));
+      assert.match(`${proposed[0].old ?? ""} ${proposed[0].text}`, /IST/);
+      assert.equal(rows(f, "SELECT id FROM outbox").length, 0, "no outbox row");
+      assert.ok(!row.log.some((m: any) => m.type === "assistant" && m.message.content.some((b: any) => b.type === "tool_use" && !b.name.startsWith("mcp__memory__"))), "memory tools only");
+      s.kill();
+    },
+  ],
+  [
+    "tidy: a second bot sharing the folder skips people.md that the first bot tidied",
+    async () => {
+      const a = folders();
+      const b = folders([], a.shared);
+      fs.appendFileSync(path.join(a.shared, "people.md"), `- ${day(3)}: Ravi Kumar: payments team.\n- ${day(3)}: Ravi Kumar: payments team.\n`);
+      await saveTidyHashes(memoryOf(a));
+      fs.appendFileSync(path.join(a.shared, "people.md"), `- ${day(1)}: Nadia Karim: data team; owns the warehouse exports.\n`);
+      const sa = await start(a, { TIMER_POLL_MS: "500" });
+      assert.equal((await tidyNow(a, sa)).status, "done");
+      assert.deepEqual(runs(a)[0].tidy.files, ["people.md"]);
+      sa.kill();
+      // B has its own loops.md to tidy, never tidied before; people.md is already done.
+      fs.appendFileSync(path.join(b.memory, "loops.md"), `- ${day(2)}: Sam Kumar is waiting on the December on-call schedule.\n`);
+      const sb = await start(b, { TIMER_POLL_MS: "500" });
+      assert.equal((await tidyNow(b, sb)).status, "done");
+      const files = runs(b)[0].tidy.files;
+      assert.ok(!files.includes("people.md") && files.includes("loops.md"), files.join(","));
+      assert.match(runs(b)[0].prompt, /^Tidy these memory files: loops\.md, done\.md\./m);
+      sb.kill();
     },
   ],
   [
@@ -634,7 +750,7 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(s.msgs.filter((m) => m.type === "text").length, 0, "a timer run's final message isn't streamed");
       assert.deepEqual(rows(f, "SELECT source, status FROM events").map((r) => ({ ...r })), [{ source: "timer", status: "done" }]);
       assert.deepEqual(rows(f, "SELECT target FROM outbox").map((r) => r.target), ["web"]);
-      const [t] = rows(f, "SELECT next_run_at, last_run_at FROM timers");
+      const [t] = rows(f, "SELECT next_run_at, last_run_at FROM timers WHERE kind = 'routine'");
       assert.equal(t.next_run_at, nextSlot("daily 08:30", Date.now(), tz), "next slot after now");
       assert.ok(t.last_run_at > 0);
       const prompt = runs(f)[0].prompt;
@@ -659,7 +775,7 @@ const tests: [string, () => Promise<void>][] = [
       s.kill();
       // Asleep since 3 days before the latest missed slot.
       const missed = zoned(`${localDate(latest, tz)} ${at}`, tz)!;
-      exec(f, "UPDATE timers SET next_run_at = ?", missed - 3 * 86_400_000);
+      exec(f, "UPDATE timers SET next_run_at = ? WHERE kind = 'routine'", missed - 3 * 86_400_000);
       s = await start(f, { SLACK_FIXTURE: news(f) });
       await s.next("run_end");
       await sleep(1500);
@@ -672,18 +788,18 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(s.msgs.filter((m) => m.type === "commit").length, 0, "not posted to the web chat");
       const dm = fs.readFileSync(path.join(f.data, "slack_dm.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
       assert.deepEqual(dm.map((d) => d.text), [out.reply]);
-      assert.equal(rows(f, "SELECT next_run_at FROM timers")[0].next_run_at, nextSlot(`daily ${at}`, Date.now(), tz));
+      assert.equal(rows(f, "SELECT next_run_at FROM timers WHERE kind = 'routine'")[0].next_run_at, nextSlot(`daily ${at}`, Date.now(), tz));
       s.kill();
       // Stale: latest missed slot 14 hours ago, more than half a day.
       const old = Date.now() - 14 * 3_600_000;
       fs.writeFileSync(path.join(f.bot, "bot.json"), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(f.bot, "bot.json"), "utf8")), routines: [brief(localTime(old, tz))] }));
       s = await start(f);
       s.kill();
-      exec(f, "UPDATE timers SET next_run_at = ?", zoned(`${localDate(old, tz)} ${localTime(old, tz)}`, tz)!);
+      exec(f, "UPDATE timers SET next_run_at = ? WHERE kind = 'routine'", zoned(`${localDate(old, tz)} ${localTime(old, tz)}`, tz)!);
       s = await start(f);
       await sleep(2500);
       assert.equal(rows(f, "SELECT id FROM events").length, 1, "stale routine skipped");
-      assert.ok(rows(f, "SELECT next_run_at FROM timers")[0].next_run_at > Date.now());
+      assert.ok(rows(f, "SELECT next_run_at FROM timers WHERE kind = 'routine'")[0].next_run_at > Date.now());
       s.kill();
     },
   ],
