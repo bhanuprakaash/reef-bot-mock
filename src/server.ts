@@ -196,7 +196,7 @@ async function run(runId: string, rows: Row[]) {
       emit,
       signal: abort.signal,
       cacheTtl: timer ? "5m" : "1h",
-      extraMcpServers: { timers: timersServer(db, bot.timezone, emit), ...(timer ? { owner: notifyServer(bot.owner, staged) } : {}) },
+      extraMcpServers: { timers: timersServer(db, bot.timezone, emit), ...(timer ? { owner: notifyServer(bot.owner, staged, open.map((r) => r.stable_id)) } : {}) },
       approve: (id, tool, input) => {
         cards.create(store, id, input);
         emit({ type: "approval", id, tool, input });

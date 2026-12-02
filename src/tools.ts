@@ -427,9 +427,9 @@ export function timersBlock(db: DatabaseSync, tz: string) {
 // Only in a timer run: the one way it reaches the owner, and its record of what it reported. Collected
 // here and written when the run commits, like a chat reply, so a failed or retried run never half-delivers.
 export type Staged = { notes: string[]; items: { id: string; summary: string; status: "open" | "resolved" }[]; resolved: string[] };
-const itemId = z.string().regex(/^(slack|gmail):.+/).describe("the item's `id` from the tool result or <ledger>, e.g. slack:C_ENG:2026-11-25T11:05 or gmail:t_lena");
+const itemId = z.string().regex(/^(slack|gmail):\S+$/).describe("the item's `id` from the tool result or <ledger>, e.g. slack:C_ENG:2026-11-25T11:05 or gmail:t_lena");
 
-export function notifyServer(owner: string, staged: Staged) {
+export function notifyServer(owner: string, staged: Staged, openIds: string[]) {
   return createSdkMcpServer({
     name: "owner",
     alwaysLoad: true,
@@ -454,6 +454,7 @@ export function notifyServer(owner: string, staged: Staged) {
         "Mark an open item in <ledger> resolved when you found it's done or answered, so no brief reports it again. Needs no message to the owner.",
         { id: itemId },
         async ({ id }) => {
+          if (!openIds.includes(id)) return fail(`no open item ${id}: use an id from <ledger>`);
           staged.resolved.push(id);
           return text(`${id} is marked resolved when this run ends.`);
         },
