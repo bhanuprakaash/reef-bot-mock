@@ -36,14 +36,15 @@ db.exec(`
   );
 `);
 // bot.db files from before timers: add the new columns; everything so far came from and went to the web chat.
-const addColumn = (table: string, column: string, fallback = "'web'") => {
+const addColumn = (table: string, column: string, fallback = "'web'", type = "TEXT") => {
   if (!(db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column))
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT DEFAULT ${fallback}`);
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type} DEFAULT ${fallback}`);
 };
 addColumn("outbox", "target");
 addColumn("outbox", "delivery_status", "NULL"); // slack_dm rows only: sending, sent, failed, maybe_sent, not_sent
 addColumn("outbox", "bookmarks", "NULL"); // JSON [source, since] pairs a slack_dm brief moves when it is sent
 addColumn("events", "surface");
+addColumn("events", "not_before", "NULL", "INTEGER"); // epoch ms: a pending event waits until then (rate limit, server error); NULL = now
 
 // Timers: the owner's routines (bot.json) and the bot's follow-ups (schedule_followup). Times are UTC
 // epoch ms, worked out in the owner's time zone. enabled = 0: a follow-up that ran or was cancelled, or
@@ -183,9 +184,10 @@ async function work() {
       // timer, alone in its own new session: neither is the owner talking, so they mustn't join their messages or
       // take over the chat's session.
       transaction(() => {
-        rows = db.prepare("SELECT id, source, payload FROM events WHERE status = 'pending' AND source = 'chat' ORDER BY id").all() as Row[];
-        if (!rows.length) rows = db.prepare("SELECT id, source, payload FROM events WHERE status = 'pending' AND source = 'job' ORDER BY id").all() as Row[];
-        if (!rows.length) rows = db.prepare("SELECT id, source, payload FROM events WHERE status = 'pending' AND source = 'timer' ORDER BY id LIMIT 1").all() as Row[];
+        const ready = `status = 'pending' AND COALESCE(not_before, 0) <= ${Date.now()}`;
+        rows = db.prepare(`SELECT id, source, payload FROM events WHERE ${ready} AND source = 'chat' ORDER BY id`).all() as Row[];
+        if (!rows.length) rows = db.prepare(`SELECT id, source, payload FROM events WHERE ${ready} AND source = 'job' ORDER BY id`).all() as Row[];
+        if (!rows.length) rows = db.prepare(`SELECT id, source, payload FROM events WHERE ${ready} AND source = 'timer' ORDER BY id LIMIT 1`).all() as Row[];
         const mark = db.prepare("UPDATE events SET status = 'running', run_id = ?, attempts = attempts + 1, updated_at = ? WHERE id = ?");
         for (const r of rows) mark.run(runId, Date.now(), r.id);
       });
@@ -195,6 +197,16 @@ async function work() {
   } finally {
     working = false;
   }
+}
+
+// A run that ended in an error, told apart by the typed fields in its log, never by its message. Anything
+// else is neither. resetsAt is in ms, 0 when the log has none.
+const waits = [30_000, 120_000, 600_000]; // before each retry after a server error
+function outage(log: any[]): { kind: "rate_limit"; resetsAt: number } | { kind: "server_error" } | undefined {
+  const limit = log.find((m) => m.type === "rate_limit_event" && m.rate_limit_info?.status === "rejected");
+  const errors = log.filter((m) => m.type === "assistant").map((m) => m.error);
+  if (limit || errors.includes("rate_limit")) return { kind: "rate_limit", resetsAt: (limit?.rate_limit_info?.resetsAt ?? 0) * 1000 };
+  if (errors.some((e) => e === "server_error" || e === "overloaded")) return { kind: "server_error" };
 }
 
 async function run(runId: string, rows: Row[]) {
@@ -208,6 +220,7 @@ async function run(runId: string, rows: Row[]) {
   broadcast({ type: "run_start", run_id: runId, events: rows.map((r) => r.id), ...(label ? { label } : {}) });
   const started = Date.now();
   let reply = "";
+  const log: any[] = [];
   const staged: Staged = { notes: [], items: [], resolved: [] };
   let committed: { ids: string[]; text: string; meta: Record<string, unknown> } | undefined;
   const emit: Emit = (e) => {
@@ -233,7 +246,8 @@ async function run(runId: string, rows: Row[]) {
         return label ? { say: label, reply: r.reply, timer: true } : { say: r.prompt, reply: r.reply };
       });
     const open = timer ? openItems() : [];
-    const { sessionId, log, result, rolled } = await runTurn({
+    const { sessionId, result, rolled } = await runTurn({
+      log,
       bot,
       botDir,
       memoryDir,
@@ -278,14 +292,16 @@ async function run(runId: string, rows: Row[]) {
     if (result?.subtype !== "success") throw new Error(result?.subtype ?? "no result");
     if (result.is_error) throw new Error(result.result || "error");
     const meta = { usd, ms: Date.now() - started, turns: result.num_turns, ...(label ? { label } : {}) };
-    const { read, failed, half } = reads(log);
+    const { read, failed, half, expired } = reads(log);
     // A source that couldn't be read is never a quiet day: the worker says so, after the brief or alone.
     const unread = [...failed].map((s) => sourceName[s]).join(" and ");
     const failedLine = timer && unread ? `Couldn't read ${unread} this time, so this doesn't cover it${timer.kind === "routine" ? "; the next brief will" : ""}.` : "";
     const partial = timer?.kind === "routine" ? [...half].filter((s) => !failed.has(s)).map((s) => sourceName[s]).join(" and ") : "";
     const halfLine = partial ? `${partial} had more than I read this time; the next brief picks up the rest.` : "";
+    // A connector whose sign-in ran out is Claude Code's to fix: the line says where, and our code never touches the credentials.
+    const signIn = [...expired].map((c) => `${sourceName[c] ?? c}'s sign-in expired: sign in again in Claude Code (/mcp).`).join("\n\n");
     // A timer run says only what it passed to notify_owner; one that passed nothing is silent: no row.
-    const text: string = timer ? [staged.notes.join("\n\n"), failedLine, halfLine].filter(Boolean).join("\n\n") : result.result || reply;
+    const text: string = [timer ? staged.notes.join("\n\n") : result.result || reply, failedLine, halfLine, signIn].filter(Boolean).join("\n\n");
     const target = timer?.target ?? "web";
     // A brief that goes to the DM moves its bookmarks only once it is sent (deliver); they wait on its outbox row.
     const moves = timer?.kind === "routine" ? [...read].filter((s) => !failed.has(s) && !half.has(s)).map((s) => [s, started]) : [];
@@ -315,9 +331,23 @@ async function run(runId: string, rows: Row[]) {
     committed = { ids, text, meta };
   } catch (err) {
     if (!apart) session = undefined;
-    const error = abort.signal.aborted ? "stopped" : err instanceof Error ? err.message : String(err);
-    db.prepare("UPDATE events SET status = 'failed', error = ?, updated_at = ? WHERE run_id = ? AND status = 'running'").run(error, Date.now(), runId);
-    broadcast({ type: "failed", run_id: runId, error });
+    const trouble = abort.signal.aborted ? undefined : outage(log);
+    const { tries } = db.prepare("SELECT MAX(attempts) AS tries FROM events WHERE run_id = ?").get(runId) as { tries: number };
+    const now = Date.now();
+    // A rate limit waits for its reset and doesn't count as a try; a server error waits as long as waits says, then fails.
+    const wait = trouble?.kind === "rate_limit" ? (trouble.resetsAt > now ? trouble.resetsAt - now : 60_000) : trouble && tries <= waits.length ? waits[tries - 1] : undefined;
+    if (wait !== undefined) {
+      db.prepare("UPDATE events SET status = 'pending', run_id = NULL, attempts = attempts - ?, not_before = ?, updated_at = ? WHERE run_id = ? AND status = 'running'").run(trouble?.kind === "rate_limit" ? 1 : 0, now + wait, now, runId);
+      broadcast({ type: "run_end", run_id: runId });
+    } else {
+      const error = abort.signal.aborted ? "stopped" : trouble ? "Claude's servers kept failing; try again later." : err instanceof Error ? err.message : String(err);
+      db.prepare("UPDATE events SET status = 'failed', error = ?, updated_at = ? WHERE run_id = ? AND status = 'running'").run(error, now, runId);
+      if (trouble && timer) {
+        const reply = `Couldn't run ${label}: Claude's servers kept failing${timer.kind === "routine" ? "; it runs again at its next time" : ""}.`;
+        db.prepare("INSERT INTO outbox (run_id, prompt, reply, meta, created_at) VALUES (?, '', ?, ?, ?)").run(runId, reply, JSON.stringify({ label }), now);
+        broadcast({ type: "commit", run_id: runId, reply, target: "web", label });
+      } else broadcast({ type: "failed", run_id: runId, error });
+    }
   } finally {
     current = undefined;
   }
@@ -441,11 +471,14 @@ const reading = /^(read_channel|read_thread|search|list_emails|read_email)/;
 function reads(log: any[]) {
   const read = new Set<string>();
   const failed = new Set<string>();
+  const expired = new Set<string>();
   const calls = new Map<string, { source: string; tool: string; key: string }>();
   const more = new Map<string, { source: string; more: boolean }>();
   for (const m of log) {
-    if (m.type === "system" && m.subtype === "init")
+    if (m.type === "system" && m.subtype === "init") {
       for (const source of sources) if (m.mcp_servers.find((s: any) => s.name === source)?.status !== "connected") failed.add(source);
+      for (const name of Object.keys(connectors)) if (m.mcp_servers.find((s: any) => s.name === name)?.status === "needs-auth") expired.add(name);
+    }
     if (m.type === "assistant")
       for (const b of m.message.content) {
         if (b.type !== "tool_use") continue;
@@ -463,7 +496,7 @@ function reads(log: any[]) {
         if (!b.is_error) more.set(call.key, { source: call.source, more: /^paging: \{.*"has_more":true/.test(body.trimEnd().split("\n").at(-1)!) });
       }
   }
-  return { read, failed, half: new Set([...more.values()].filter((m) => m.more).map((m) => m.source)) };
+  return { read, failed, expired, half: new Set([...more.values()].filter((m) => m.more).map((m) => m.source)) };
 }
 const sourceName: Record<string, string> = { slack: "Slack", gmail: "Gmail" };
 
@@ -565,7 +598,8 @@ function timerPrompt(p: TimerPayload, unsettled: Unsettled[]) {
 
 // On start and every TIMER_POLL_MS (10 s); after the Mac sleeps, the first tick on wake catches up.
 const tick = () => {
-  if (fireDue(Date.now())) work().catch(console.error);
+  const now = Date.now();
+  if (fireDue(now) || db.prepare("SELECT 1 FROM events WHERE status = 'pending' AND not_before <= ?").get(now)) work().catch(console.error);
 };
 setInterval(() => {
   try {

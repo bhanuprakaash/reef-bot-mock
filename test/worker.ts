@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -954,6 +955,38 @@ const tests: [string, () => Promise<void>][] = [
       assert.match(rows(f, "SELECT error FROM events")[0].error, /3 attempts/);
       assert.equal(s.msgs.filter((m) => m.type === "run_start").length, 0);
       s.kill();
+    },
+  ],
+  [
+    "rate limit: the event waits until the reset, doesn't count as a try, and runs again when it is due",
+    async () => {
+      const reset = Math.floor(Date.now() / 1000) + 120;
+      const posts: number[] = [];
+      const api = http.createServer((req, res) => {
+        req.resume();
+        if (req.method === "POST" && req.url?.startsWith("/v1/messages")) {
+          posts.push(Date.now());
+          res.writeHead(429, { "content-type": "application/json", "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": String(reset), "anthropic-ratelimit-unified-5h-status": "rejected", "anthropic-ratelimit-unified-5h-reset": String(reset), "anthropic-ratelimit-unified-representative-claim": "five_hour" });
+          res.end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "limit" } }));
+        } else res.writeHead(200).end("{}");
+      });
+      await new Promise<void>((r) => api.listen(0, "127.0.0.1", r));
+      const f = folders();
+      const s = await start(f, { TIMER_POLL_MS: "500", ANTHROPIC_BASE_URL: `http://127.0.0.1:${(api.address() as net.AddressInfo).port}` });
+      try {
+        await s.post("/chat", { id: "x", text: "What did I promise Priya?" });
+        await until(() => rows(f, "SELECT id FROM events WHERE status = 'pending' AND not_before IS NOT NULL").length === 1, 60_000);
+        assert.deepEqual(rows(f, "SELECT status, attempts, not_before, error FROM events").map((e) => [e.status, e.attempts, e.not_before, e.error]), [["pending", 0, reset * 1000, null]]);
+        const first = posts.length;
+        await sleep(2000);
+        assert.equal(posts.length, first, "no run while it waits");
+        set(f, "UPDATE events SET not_before = ?", Date.now() - 1000);
+        await until(() => posts.length > first, 10_000);
+        await until(() => rows(f, `SELECT id FROM events WHERE status = 'pending' AND attempts = 0 AND not_before = ${reset * 1000}`).length === 1, 60_000);
+      } finally {
+        s.kill();
+        api.close();
+      }
     },
   ],
   [

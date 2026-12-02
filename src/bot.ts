@@ -229,11 +229,12 @@ export type Turn = {
   extraMcpServers?: Record<string, any>; // timers, notify_owner
   extraKnown?: string; // more index blocks for <known> (<timers>)
   memoryOnly?: boolean; // the memory tidy: memory tools only, no Slack, progress or others
+  log?: any[]; // the SDK messages go here as they come, so a caller can read them after a run that threw
 };
 
 // One user message through the bot. Returns the session to resume and the SDK messages.
 export async function runTurn(t: Turn) {
-  const log: any[] = [];
+  const log: any[] = t.log ?? [];
   let sessionId = t.sessionId;
   const real = t.slack === null;
   const dirs = { shared: t.sharedDir, bot: t.memoryDir };
