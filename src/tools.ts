@@ -232,7 +232,7 @@ export function memoryServer(dirs: Dirs, mode: string, emit: Emit, touched: Set<
   const tools = [
     tool(
       "remember",
-      "Save one fact for later as a dated line in a memory file (created if missing). A fact that holds only for a while says until when, as a date: 'Omar Haddad covers billing until 2026-12-14'.",
+      "Save one fact for later as a dated line in a memory file (created if missing). A fact that holds only for a while says until when, as a date: 'Omar Haddad covers billing until 2026-12-14'. On me.md, the owner's own file, the line becomes a card they approve.",
       { file: fileName, line: z.string() },
       async ({ file, line }) => {
         const p = memoryPath(dirs, file);
@@ -246,7 +246,7 @@ export function memoryServer(dirs: Dirs, mode: string, emit: Emit, touched: Set<
     ),
     tool(
       "edit_memory",
-      "Change or remove text in a memory file. `old` must match exactly once; empty `new` removes it.",
+      "Change or remove text in a memory file. `old` must match exactly once; empty `new` removes it. On me.md, the owner's own file, this is how you propose a change: it becomes a card they approve, and nothing is written until they do.",
       { file: fileName, old: z.string(), new: z.string() },
       async ({ file, old, new: replacement }) => {
         const p = memoryPath(dirs, file);
