@@ -12,6 +12,7 @@ export type Bot = {
   effort: string;
   memoryMode: string;
   timezone: string; // the owner's; default: this machine's
+  connectors?: string[]; // which of the app's connectors (CONNECTORS file) this bot uses
   routines?: Routine[];
 };
 export type Routine = { name: string; schedule: string; prompt: string; target?: string; skills?: string[] }; // schedule: "daily 08:30", "weekdays 09:00", "every 30m"
@@ -90,7 +91,7 @@ export function nextSlot(schedule: string, after: number, tz: string, from = aft
   throw new Error(`no slot for ${schedule}`);
 }
 
-// SLACK=real: the official Slack MCP (reuses Claude Code's stored sign-in), read-only for testing.
+// Real Slack is the user's Claude Code connector (reuses its stored sign-in), read-only for testing.
 // Known writes are hidden from the model; anything else not on the read list is denied.
 const slackReads = new Set(
   "read_channel read_thread read_canvas read_file read_list read_list_comments read_user_profile search_channels search_emojis search_public search_public_and_private search_users list_user_channels list_channel_members get_reactions"
@@ -101,12 +102,26 @@ const slackWrites =
   "send_message send_message_draft schedule_message add_reaction add_list_comment add_list_record create_canvas create_conversation create_list update_canvas update_list update_list_comment update_list_record get_file_upload_url complete_file_upload"
     .split(" ")
     .map((t) => `mcp__slack__slack_${t}`);
-const realSlackServer = {
-  type: "http" as const,
-  url: "https://mcp.slack.com/mcp",
-  oauth: { clientId: "1601185624273.8899143856786", callbackPort: 3118 },
-  alwaysLoad: true,
-};
+// The user's Claude Code connectors (plugins, MCP servers) and their configs, by Claude Code's name.
+// The first init message comes before any model call, so stopping there costs no tokens. Configs can carry
+// headers: keep them in memory.
+export async function discoverConnectors(): Promise<Record<string, any>> {
+  const q = query({
+    prompt: "hi",
+    options: { settingSources: ["user"], tools: [], cwd: workDir, env: { PATH: process.env.PATH, HOME: process.env.HOME, USER: process.env.USER } },
+  });
+  try {
+    for await (const m of q) {
+      if (m.type !== "system" || m.subtype !== "init") continue;
+      const found = Object.fromEntries((await q.mcpServerStatus()).map((s) => [s.name, s.config]));
+      await q.interrupt();
+      return found;
+    }
+  } finally {
+    q.close();
+  }
+  throw new Error("Claude Code reported no connectors");
+}
 const needsApproval = new Set(["mcp__slack__send_message"]);
 // Once a run has read Slack or email, what it starts or schedules may come from someone else's words: these wait for a click.
 const heldAfterReading: Record<string, string> = {
@@ -149,6 +164,7 @@ export type Turn = {
   sharedDir: string; // me.md and people.md, shared by every bot
   memoryMode: string;
   slack: Slack | null; // null: real Slack
+  connectors?: Record<string, any>; // the connectors this bot may use, by our source name; configs from discoverConnectors
   gmail?: Gmail; // fake Gmail; none: no email tools
   sessionId?: string;
   history?: Exchange[]; // earlier exchanges in this chat, for a new session
@@ -218,8 +234,9 @@ export async function runTurn(t: Turn) {
       mcpServers: t.memoryOnly
         ? { memory: memoryServer(dirs, t.memoryMode, t.emit, touched, t.bot.timezone) }
         : {
-            slack: real ? realSlackServer : slackServer(t.slack!, t.bot.slackUser),
+            ...(t.slack ? { slack: slackServer(t.slack, t.bot.slackUser) } : {}),
             ...(t.gmail ? { gmail: gmailServer(t.gmail) } : {}),
+            ...t.connectors,
             memory: memoryServer(dirs, t.memoryMode, t.emit, touched, t.bot.timezone),
             progress: progressServer(t.memoryDir, t.emit, touched),
             skills: skillsServer(t.botDir, t.bot.owner),

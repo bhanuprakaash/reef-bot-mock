@@ -65,7 +65,7 @@ async function start() {
   for (const k of ["FRESH", "MEMORY", "SESSION", "SLACK_FIXTURE", "GMAIL_FIXTURE", "BOT_TZ", "TIMER_GRACE_MIN"]) delete env[k];
   const child: ChildProcess = spawn("node", [path.join(root, "src", "server.ts")], {
     detached: true,
-    env: { ...env, SLACK: "real", PORT: String(port), DATA: data, BOT_DIR: botDir, SHARED_MEMORY_DIR: shared, BOT_MEMORY_DIR: path.join(botDir, "memory"), TIMER_POLL_MS: "500" },
+    env: { ...env, CONNECTORS: path.join(root, "connectors.json"), PORT: String(port), DATA: data, BOT_DIR: botDir, SHARED_MEMORY_DIR: shared, BOT_MEMORY_DIR: path.join(botDir, "memory"), TIMER_POLL_MS: "500" },
     stdio: ["ignore", "ignore", "inherit"],
   });
   for (let i = 0; i < 100 && !(await fetch(`http://127.0.0.1:${port}/bot`).then((r) => r.ok, () => false)); i++) await sleep(100);

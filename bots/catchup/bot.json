@@ -6,6 +6,7 @@
   "effort": "medium",
   "memoryMode": "hybrid",
   "timezone": "Asia/Kolkata",
+  "connectors": ["slack"],
   "routines": [
     {
       "name": "morning-brief",

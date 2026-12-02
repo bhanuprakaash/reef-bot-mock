@@ -11,7 +11,7 @@ Needs Node 22.6+ (runs TypeScript directly) and Claude Code signed in.
 ```sh
 npm install
 npm start          # fake Slack, http://127.0.0.1:4700
-npm run real       # your real Slack, read-only, http://127.0.0.1:4701
+npm run real       # CONNECTORS=connectors.json: your real Slack, read-only, http://127.0.0.1:4701
 npm test           # battle tests; see docs/testing.md
 ```
 
@@ -21,8 +21,13 @@ Settings: `BOT=catchup` (folder under `bots/`), `MEMORY=push|pull|hybrid`, `MEMO
 `data/<BOT>`), `BOT_DIR` (default `bots/<BOT>`), `SHARED_MEMORY_DIR` (default `memory/`: `me.md` and
 `people.md`, shared by every bot) and `BOT_MEMORY_DIR` (default `<BOT_DIR>/memory`) move the
 server's folders; `npm run real` uses `data/real/` and `data/real/memory/`. `FRESH=1` clears the
-saved messages and replies on start. Real Slack reuses the Claude Slack plugin's sign-in from
-Claude Code.
+saved messages and replies on start. `CONNECTORS` names a file of the connectors Reef may use (below);
+unset, Slack and Gmail are the fakes.
+
+`connectors.json` (git-ignored) is `{ "slack": "plugin:slack:slack" }`: our source name, then the
+connector's name in your Claude Code (plugin, MCP server). `bot.json` says which of those a bot uses:
+`"connectors": ["slack"]`. A connector needs both lists to reach a run; one missing from Claude Code is
+skipped with a line at start. Real runs reuse Claude Code's sign-in; the configs stay in memory.
 
 To see what goes to Anthropic: `npm run proxy`, then start `src/server.ts` with
 `ANTHROPIC_BASE_URL=http://127.0.0.1:4600`. Requests land in `data/captures/` (`PROXY_PORT` and

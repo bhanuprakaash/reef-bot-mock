@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { interval, loadBot, localDate, nextSlot, runTurn, stamp, type Emit } from "./bot.ts";
+import { discoverConnectors, interval, loadBot, localDate, nextSlot, runTurn, stamp, type Emit } from "./bot.ts";
 import * as cards from "./approvals.ts";
 import { jobsServer, openJobs, type Brief } from "./jobs.ts";
 import { ensureMemory, followupError, loadGmail, loadSlack, meDuplicates, notifyServer, postMessage, saveTidyHashes, scheduleFollowup, skillFile, skillLead, skillNames, skillsBlock, tidyChanged, tidyCode, timersBlock, timersServer, unknownSkill, type Followup, type Staged } from "./tools.ts";
@@ -94,7 +94,19 @@ const jobs = openJobs(dataDir, ({ id, state, run_no }) => {
 });
 jobs.recover();
 
-const realSlack = process.env.SLACK === "real";
+// CONNECTORS names a file { "<our source>": "<Claude Code connector name>" } of what the app may use;
+// the bot uses those its bot.json `connectors` lists. Configs stay in memory (they can carry headers).
+const connectors: Record<string, any> = {};
+if (process.env.CONNECTORS) {
+  const allowed: Record<string, string> = JSON.parse(fs.readFileSync(process.env.CONNECTORS, "utf8"));
+  const wanted = (bot.connectors ?? []).filter((name) => name in allowed);
+  const found = wanted.length ? await discoverConnectors() : {};
+  for (const name of wanted) {
+    if (found[allowed[name]]) connectors[name] = found[allowed[name]];
+    else console.error(`connector ${name}: ${allowed[name]} is not in Claude Code's list; skipped`);
+  }
+}
+const realSlack = "slack" in connectors;
 const slack = realSlack ? null : loadSlack(process.env.SLACK_FIXTURE ?? path.join(root, "fixtures", "slack.json")); // SLACK_FIXTURE: tests change Slack
 const gmail = realSlack ? undefined : loadGmail(process.env.GMAIL_FIXTURE ?? path.join(root, "fixtures", "gmail.json"));
 // Bookmarks: per source, the time a routine reads from. Set by the worker in the run's commit, never by the bot.
@@ -221,6 +233,7 @@ async function run(runId: string, rows: Row[]) {
       sharedDir,
       memoryMode,
       slack,
+      connectors,
       gmail: timer ? gmail : undefined,
       sessionId: prev?.id,
       history,
@@ -591,7 +604,7 @@ http
       if (card) broadcast({ type: "card_updated", card });
       return json(res, card ?? null, card ? 200 : 404);
     }
-    if (req.url === "/bot") return json(res, { name: bot.name, memoryMode, slack: realSlack ? "real, read-only" : "fake" });
+    if (req.url === "/bot") return json(res, { name: bot.name, memoryMode, slack: realSlack ? "real, read-only" : "fake", connectors: Object.keys(connectors) });
     res.writeHead(200, { "content-type": "text/html" }).end(fs.readFileSync(path.join(root, "index.html")));
   })
   .listen(Number(process.env.PORT ?? 4700), "127.0.0.1", () => {

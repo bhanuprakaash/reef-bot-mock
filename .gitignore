@@ -12,3 +12,6 @@ bots/*/memory/
 
 # which repos coding jobs may use, and their models (see README)
 coding.json
+
+# which Claude Code connectors Reef may use (see README)
+connectors.json
