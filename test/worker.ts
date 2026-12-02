@@ -154,9 +154,7 @@ function slackWith(f: Folders, channel: string, user: string, text: string, ago 
 }
 const gmailWith = (f: Folders, thread: string, from: string, subject: string, text: string, ago = 60_000) =>
   fixtureWith(f, "gmail", (x, ts) => ((x.threads[thread] ??= { subject, messages: [] }).messages.push({ ts, from, to: "Bhanu", text })), ago);
-// Something new for a brief to report, so a routine isn't silent.
 const news = (f: Folders) => slackWith(f, "D_SAMK", "U_SAMK", "Reminder: I need the December on-call schedule before Friday's planning meeting.");
-// The fixture copy with `fault` set: every read of that source fails with it.
 function down(f: Folders, name: "slack" | "gmail", fault = "timeout") {
   const file = fixtureWith(f, name, () => {}, 0);
   fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), fault }));
@@ -164,7 +162,6 @@ function down(f: Folders, name: "slack" | "gmail", fault = "timeout") {
 }
 const bookmark = (f: Folders, source: string) => rows(f, `SELECT since FROM bookmarks WHERE source = '${source}'`)[0]?.since;
 const ledger = (f: Folders) => rows(f, "SELECT * FROM ledger ORDER BY first_reported");
-// Sam Kumar asks for the on-call schedule `ago` ms back; his message's ledger id as the bot sees it.
 function samAsks(f: Folders, ago: number) {
   const file = slackWith(f, "D_SAMK", "U_SAMK", "Reminder: I need the December on-call schedule before Friday's planning meeting.", ago);
   return { file, id: `slack:D_SAMK:${loadSlack(file).channels.D_SAMK.messages.at(-1)!.ts}` };
@@ -592,7 +589,6 @@ const tests: [string, () => Promise<void>][] = [
       const rec = ledger(f).find((r) => r.stable_id === sam.id);
       assert.ok(rec, `Sam's item recorded as ${sam.id}: ${JSON.stringify(ledger(f))}`);
       assert.equal(rec.status, "open");
-      // A day passes: move the brief's records back 24 hours. Ravi writes this morning.
       set(f, "UPDATE ledger SET first_reported = first_reported - ?, last_reported = last_reported - ?", 24 * H, 24 * H);
       set(f, "UPDATE bookmarks SET since = since - ?", 24 * H);
       const firstAt = ledger(f).find((r) => r.stable_id === sam.id).first_reported;

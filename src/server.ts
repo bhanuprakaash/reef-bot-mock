@@ -157,7 +157,7 @@ async function run(runId: string, rows: Row[]) {
   broadcast({ type: "run_start", run_id: runId, events: rows.map((r) => r.id), ...(label ? { label } : {}) });
   const started = Date.now();
   let reply = "";
-  const staged: Staged = { notes: [], items: [], resolved: [] }; // a timer run's notify_owner messages (its only output) and ledger changes
+  const staged: Staged = { notes: [], items: [], resolved: [] };
   let committed: { ids: string[]; text: string; meta: Record<string, unknown> } | undefined;
   const emit: Emit = (e) => {
     if (e.type === "text") {
@@ -246,7 +246,6 @@ async function run(runId: string, rows: Row[]) {
   deliver({ run_id: runId, reply: committed.text, target: timer?.target ?? "web", ...committed.meta });
 }
 
-// Where a routine reads each source from: its bookmark, or 24 hours back when it has none.
 function bookmarksBlock(started: number) {
   const since = (source: string) => (db.prepare("SELECT since FROM bookmarks WHERE source = ?").get(source) as { since: number } | undefined)?.since ?? started - 86_400_000;
   return (
@@ -275,7 +274,7 @@ const retryable = /timeout|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|fetch fai
 function reads(log: any[]) {
   const read = new Set<string>();
   const failed = new Set<string>();
-  const calls = new Map<string, string>(); // tool_use id → source
+  const calls = new Map<string, string>();
   for (const m of log) {
     if (m.type === "assistant")
       for (const b of m.message.content)

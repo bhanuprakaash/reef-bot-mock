@@ -45,7 +45,6 @@ export function loadSlack(fixture: string): Slack {
   return slack;
 }
 
-// Fake Gmail, read-only, the same way.
 export function loadGmail(fixture: string): Gmail {
   const gmail: Gmail = JSON.parse(fs.readFileSync(fixture, "utf8"));
   const shift = weeksSince(gmail.anchor);
