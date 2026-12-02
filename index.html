@@ -171,7 +171,7 @@
   // Replies and notes go above the status line while a run works, else at the end; a new message goes last.
   const put = (node) => { status ? log.insertBefore(node, status) : log.append(node); scrollTo(0, document.body.scrollHeight); return node; };
   const you = (text, at) => { const d = el("div", "you"); d.append(el("div", "bubble chat", text), el("span", "time", clock(at))); log.append(d); scrollTo(0, document.body.scrollHeight); return d; };
-  const footer = (m, at) => el("div", "footer", `${m.label ? `${m.label} · ` : ""}${clock(at)} · Worked ${(m.ms / 1000).toFixed(1)}s · $${m.usd.toFixed(4)} · ${m.turns} turns`);
+  const footer = (m, at) => el("div", "footer", `${m.label ? `${m.label} · ` : ""}${m.target === "slack_dm" ? "Slack DM · " : ""}${clock(at)} · Worked ${(m.ms / 1000).toFixed(1)}s · $${m.usd.toFixed(4)} · ${m.turns} turns`);
   const failure = (error) => put(el("div", "error", error === "stopped" ? "Stopped." : `Something went wrong: ${error}`));
   const card = (c) =>
     put(approval({ id: c.id, tool: c.kind === "memory" ? "edit_memory" : c.kind === "push" ? "push" : c.kind === "start" || c.kind === "schedule_followup" ? c.kind : "send_message", input: c.kind === "memory" ? { file: c.file, old: c.old, text: c.text } : c.kind === "push" ? c : c.input ? c.input : { channel: c.channel, reply_to: c.reply_to, text: c.text } }));

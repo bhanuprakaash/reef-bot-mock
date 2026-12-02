@@ -66,7 +66,7 @@ type Folders = ReturnType<typeof folders>;
 async function start(f: Folders, extra: Record<string, string> = {}) {
   const port = await freePort();
   const env = { ...process.env };
-  for (const k of ["CONNECTORS", "FRESH", "MEMORY", "DATA", "BOT_DIR", "SHARED_MEMORY_DIR", "BOT_MEMORY_DIR", "PORT", "TIMER_POLL_MS", "TIMER_GRACE_MIN", "BOT_TZ", "SESSION", "SLACK_FIXTURE", "GMAIL_FIXTURE", "CODING", "STUCK_MIN"]) delete env[k];
+  for (const k of ["CONNECTORS", "FRESH", "MEMORY", "DATA", "BOT_DIR", "SHARED_MEMORY_DIR", "BOT_MEMORY_DIR", "PORT", "TIMER_POLL_MS", "TIMER_GRACE_MIN", "BOT_TZ", "SESSION", "SLACK_FIXTURE", "GMAIL_FIXTURE", "SLACK_USER", "CODING", "STUCK_MIN"]) delete env[k];
   const child = spawn("node", [path.join(root, "src", "server.ts")], {
     detached: true,
     env: { ...env, PORT: String(port), DATA: f.data, BOT_DIR: f.bot, SHARED_MEMORY_DIR: f.shared, BOT_MEMORY_DIR: f.memory, ...extra },
@@ -1010,7 +1010,7 @@ const tests: [string, () => Promise<void>][] = [
       const missed = zoned(`${localDate(latest, tz)} ${at}`, tz)!;
       exec(f, "UPDATE timers SET next_run_at = ? WHERE kind = 'routine'", missed - 3 * 86_400_000);
       s = await start(f, { SLACK_FIXTURE: news(f) });
-      await s.next("run_end");
+      await s.next("commit");
       await sleep(1500);
       assert.equal(rows(f, "SELECT id FROM events").length, 1, "one run, no backfill");
       assert.equal(JSON.parse(rows(f, "SELECT payload FROM events")[0].payload).scheduled_at, missed);
@@ -1018,7 +1018,6 @@ const tests: [string, () => Promise<void>][] = [
       const [out] = rows(f, "SELECT reply, target FROM outbox");
       assert.equal(out.target, "slack_dm");
       assert.match(out.reply, LATE, `says it's late: ${out.reply.slice(0, 200)}`);
-      assert.equal(s.msgs.filter((m) => m.type === "commit").length, 0, "not posted to the web chat");
       const dm = fs.readFileSync(path.join(f.data, "slack_dm.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
       assert.deepEqual(dm.map((d) => d.text), [out.reply]);
       assert.equal(rows(f, "SELECT next_run_at FROM timers WHERE kind = 'routine'")[0].next_run_at, nextSlot(`daily ${at}`, Date.now(), tz));
@@ -1033,6 +1032,66 @@ const tests: [string, () => Promise<void>][] = [
       await sleep(2500);
       assert.equal(rows(f, "SELECT id FROM events").length, 1, "stale routine skipped");
       assert.ok(rows(f, "SELECT next_run_at FROM timers WHERE kind = 'routine'")[0].next_run_at > Date.now());
+      s.kill();
+    },
+  ],
+  [
+    "slack_dm brief: in the DM stub and on the page, sent, and its bookmarks moved only then",
+    async () => {
+      const f = folders([brief("08:30", "slack_dm")]);
+      (await start(f)).kill();
+      const old = Date.now() - 30 * H;
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?), ('gmail', ?, ?)", old, old, old, old);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: news(f) });
+      const t0 = Date.now();
+      dueNow(f);
+      const commit = await s.next("commit");
+      await until(() => rows(f, "SELECT id FROM outbox WHERE delivery_status = 'sent'").length === 1);
+      const [out] = rows(f, "SELECT reply, target, delivery_status, bookmarks FROM outbox");
+      assert.equal(out.target, "slack_dm");
+      assert.equal(commit.reply, out.reply);
+      assert.equal(commit.target, "slack_dm");
+      const dm = fs.readFileSync(path.join(f.data, "slack_dm.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.deepEqual(dm.map((d) => [d.to, d.text]), [["U_BHANU", out.reply]]);
+      const snap = await snapshot(s);
+      assert.deepEqual(snap.messages.map((m: any) => [m.who, m.reply, m.meta?.target]), [["bot", out.reply, "slack_dm"]]);
+      assert.deepEqual(JSON.parse(out.bookmarks).map(([source]: string[]) => source).sort(), ["gmail", "slack"], "the moves were stored on the row");
+      for (const source of ["slack", "gmail"]) assert.ok(bookmark(f, source) >= t0 && bookmark(f, source) <= Date.now(), `${source} bookmark moved to the run's start`);
+      s.kill();
+    },
+  ],
+  [
+    "slack_dm crash: a brief left sending becomes maybe_sent on start, is not sent again, and its bookmarks stay",
+    async () => {
+      const f = folders();
+      (await start(f)).kill();
+      const old = Date.now() - 30 * H;
+      set(f, "INSERT INTO bookmarks (source, since, updated_at) VALUES ('slack', ?, ?)", old, old);
+      set(f, "INSERT INTO outbox (run_id, prompt, reply, meta, created_at, target, delivery_status, bookmarks) VALUES ('r1', 'p', 'Morning brief: Priya is waiting.', '{}', ?, 'slack_dm', 'sending', ?)", Date.now() - H, JSON.stringify([["slack", Date.now() - H]]));
+      const s = await start(f, { TIMER_POLL_MS: "500" });
+      await sleep(1500);
+      assert.deepEqual(rows(f, "SELECT delivery_status FROM outbox").map((r) => r.delivery_status), ["maybe_sent"]);
+      assert.equal(bookmark(f, "slack"), old, "bookmark unchanged");
+      assert.ok(!fs.existsSync(path.join(f.data, "slack_dm.jsonl")), "nothing sent");
+      s.kill();
+    },
+  ],
+  [
+    "slack_dm settle: after a maybe_sent brief the next run is told to read the DM, and code marks the brief sent from what it read",
+    async () => {
+      const f = folders([brief("08:30", "slack_dm")]);
+      (await start(f)).kill();
+      const first = 'Morning brief: "retry-loop" review, Priya is waiting.';
+      const at = Date.now() - 3 * H;
+      set(f, "INSERT INTO outbox (run_id, prompt, reply, meta, created_at, target, delivery_status, bookmarks) VALUES ('r1', 'p', ?, '{}', ?, 'slack_dm', 'maybe_sent', ?)", `*${first}*\n- Ravi asked about pairing.`, at, JSON.stringify([["elsewhere", 1]]));
+      const slack = fixtureWith(f, "slack", (x, ts) => (x.channels.U_BHANU = { name: "dm-bhanu", messages: [{ ts, user: "U_BHANU", text: `${first}\n- Ravi asked about pairing.` }] }), 170 * 60_000);
+      const s = await start(f, { TIMER_POLL_MS: "500", SLACK_FIXTURE: slack });
+      dueNow(f);
+      await until(() => rows(f, "SELECT id FROM events WHERE source = 'timer' AND status = 'done'").length === 1, 180_000);
+      assert.match(runs(f)[0].prompt, /\[Your brief from .* may not have reached Bhanu's Slack DM: its send was cut off\. Read the DM \(channel U_BHANU\) since .*leave out what it already told them\.\]/);
+      const [row] = rows(f, "SELECT delivery_status FROM outbox WHERE run_id = 'r1'");
+      assert.equal(row.delivery_status, "sent", "the run read the DM and the brief's start was in it");
+      assert.equal(rows(f, "SELECT source FROM bookmarks WHERE source = 'elsewhere'").length, 0, "a settled row's stored moves are not applied");
       s.kill();
     },
   ],

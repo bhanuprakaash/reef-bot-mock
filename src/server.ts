@@ -41,6 +41,8 @@ const addColumn = (table: string, column: string, fallback = "'web'") => {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT DEFAULT ${fallback}`);
 };
 addColumn("outbox", "target");
+addColumn("outbox", "delivery_status", "NULL"); // slack_dm rows only: sending, sent, failed, maybe_sent, not_sent
+addColumn("outbox", "bookmarks", "NULL"); // JSON [source, since] pairs a slack_dm brief moves when it is sent
 addColumn("events", "surface");
 
 // Timers: the owner's routines (bot.json) and the bot's follow-ups (schedule_followup). Times are UTC
@@ -83,6 +85,8 @@ db.prepare(
   `UPDATE events SET status = IIF(attempts >= 3, 'failed', 'pending'), run_id = IIF(attempts >= 3, run_id, NULL),
      error = IIF(attempts >= 3, 'gave up after 3 attempts', error), updated_at = ? WHERE status = 'running'`,
 ).run(Date.now());
+// A brief whose send was cut off by a crash: possibly in the DM, so never sent again.
+db.prepare("UPDATE outbox SET delivery_status = 'maybe_sent' WHERE delivery_status = 'sending'").run();
 cards.recover(store);
 const jobs = openJobs(dataDir, ({ id, state, run_no }) => {
   const now = Date.now();
@@ -107,9 +111,10 @@ if (process.env.CONNECTORS) {
   }
 }
 const realSlack = "slack" in connectors;
+const ownerSlack = process.env.SLACK_USER ?? bot.slackUser;
 const slack = realSlack ? null : loadSlack(process.env.SLACK_FIXTURE ?? path.join(root, "fixtures", "slack.json")); // SLACK_FIXTURE: tests change Slack
 const gmail = realSlack ? undefined : loadGmail(process.env.GMAIL_FIXTURE ?? path.join(root, "fixtures", "gmail.json"));
-// Bookmarks: per source, the time a routine reads from. Set by the worker in the run's commit, never by the bot.
+// Bookmarks: per source, the time a routine reads from. Set by the worker (in the run's commit, or when its brief is sent), never by the bot.
 db.exec("CREATE TABLE IF NOT EXISTS bookmarks (source TEXT PRIMARY KEY, since INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
 const sources = gmail ? ["slack", "gmail"] : ["slack"];
 // The ledger: what timer runs reported, per item, and whether it's still open. Written only in a run's commit.
@@ -165,6 +170,7 @@ const transaction = (fn: () => void) => {
 };
 
 type Row = { id: number; source: string; payload: string };
+type Unsettled = { id: number; reply: string; created_at: number };
 let working = false;
 async function work() {
   if (working) return;
@@ -215,7 +221,8 @@ async function run(runId: string, rows: Row[]) {
   try {
     // Card outcomes are for the chat session; a timer run's new session would take them and drop them.
     const { lines, ids } = apart ? { lines: "", ids: [] } : cards.outcomes(store);
-    const texts = timer ? timerPrompt(timer) : wake ? wakePrompt(rows) : rows.map((r) => JSON.parse(r.payload).text).join("\n\n");
+    const unsettled = timer?.kind === "routine" ? (db.prepare("SELECT id, reply, created_at FROM outbox WHERE target = 'slack_dm' AND delivery_status = 'maybe_sent' ORDER BY id").all() as Unsettled[]) : [];
+    const texts = timer ? timerPrompt(timer, unsettled) : wake ? wakePrompt(rows) : rows.map((r) => JSON.parse(r.payload).text).join("\n\n");
     const prompt = lines ? `${lines}\n\n${texts}` : texts;
     const prev = apart ? undefined : session;
     // What the bot already told the owner: chat replies and what timer runs sent, on any surface.
@@ -280,12 +287,16 @@ async function run(runId: string, rows: Row[]) {
     // A timer run says only what it passed to notify_owner; one that passed nothing is silent: no row.
     const text: string = timer ? [staged.notes.join("\n\n"), failedLine, halfLine].filter(Boolean).join("\n\n") : result.result || reply;
     const target = timer?.target ?? "web";
+    // A brief that goes to the DM moves its bookmarks only once it is sent (deliver); they wait on its outbox row.
+    const moves = timer?.kind === "routine" ? [...read].filter((s) => !failed.has(s) && !half.has(s)).map((s) => [s, started]) : [];
+    const held = target === "slack_dm" && !!text;
+    const dm = timer?.kind === "routine" ? dmReads(log) : [];
     transaction(() => {
-      if (timer?.kind === "routine") {
+      if (timer?.kind === "routine")
         for (const source of sources) db.prepare("INSERT OR IGNORE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, started - firstWindow, Date.now());
-        for (const source of read)
-          if (!failed.has(source) && !half.has(source)) db.prepare("INSERT OR REPLACE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, started, Date.now());
-      }
+      if (!held) moveBookmarks(moves);
+      if (dm.length)
+        for (const r of unsettled) db.prepare("UPDATE outbox SET delivery_status = ? WHERE id = ?").run(dm.some((t) => told(t, r.reply)) ? "sent" : "not_sent", r.id);
       const now = Date.now();
       for (const i of staged.items)
         db.prepare(
@@ -293,7 +304,10 @@ async function run(runId: string, rows: Row[]) {
            ON CONFLICT (source, stable_id) DO UPDATE SET summary = excluded.summary, status = excluded.status, last_reported = excluded.last_reported`,
         ).run(i.id.split(":")[0], i.id, i.summary, i.status, now, now);
       for (const id of staged.resolved) db.prepare("UPDATE ledger SET status = 'resolved' WHERE source = ? AND stable_id = ?").run(id.split(":")[0], id);
-      if (text) db.prepare("INSERT INTO outbox (run_id, prompt, reply, meta, created_at, target) VALUES (?, ?, ?, ?, ?, ?)").run(runId, prompt, text, JSON.stringify(meta), Date.now(), target);
+      if (text)
+        db.prepare("INSERT INTO outbox (run_id, prompt, reply, meta, created_at, target, delivery_status, bookmarks) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+          runId, prompt, text, JSON.stringify(meta), Date.now(), target, target === "slack_dm" ? "sending" : null, held ? JSON.stringify(moves) : null,
+        );
       const { changes } = db.prepare("UPDATE events SET status = 'done', updated_at = ? WHERE run_id = ?").run(Date.now(), runId);
       if (changes !== rows.length) throw new Error(`committed ${changes} of ${rows.length} events`);
     });
@@ -310,7 +324,7 @@ async function run(runId: string, rows: Row[]) {
   if (!committed) return;
   cards.markHeard(store, committed.ids);
   if (!committed.text) return broadcast({ type: "run_end", run_id: runId }); // silent: nothing posted, the page stops its status line
-  deliver({ run_id: runId, reply: committed.text, target: timer?.target ?? "web", ...committed.meta });
+  await deliver({ run_id: runId, reply: committed.text, target: timer?.target ?? "web", ...committed.meta });
 }
 
 // The daily memory tidy. The code pass runs every time; the model only when a tidied file changed since
@@ -389,6 +403,9 @@ const bytes = (dir: string) =>
   Object.fromEntries((fs.readdirSync(dir, { recursive: true }) as string[]).filter((f) => f.endsWith(".md")).sort().map((f) => [f, fs.statSync(path.join(dir, f)).size]));
 
 const firstWindow = 86_400_000;
+const moveBookmarks = (moves: (string | number)[][]) => {
+  for (const [source, since] of moves) db.prepare("INSERT OR REPLACE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, since, Date.now());
+};
 function bookmarksBlock(started: number) {
   const since = (source: string) => (db.prepare("SELECT since FROM bookmarks WHERE source = ?").get(source) as { since: number } | undefined)?.since ?? started - firstWindow;
   return (
@@ -450,14 +467,42 @@ function reads(log: any[]) {
 }
 const sourceName: Record<string, string> = { slack: "Slack", gmail: "Gmail" };
 
-// Where a committed message goes. web: the chat page over SSE. slack_dm: a stub, kept in
-// data/slack_dm.jsonl, not shown in the web chat.
-function deliver(row: { run_id: string; reply: string; target: string } & Record<string, unknown>) {
-  if (row.target === "slack_dm") {
-    fs.appendFileSync(path.join(dataDir, "slack_dm.jsonl"), JSON.stringify({ at: new Date().toISOString(), to: bot.slackUser, text: row.reply }) + "\n");
-    console.log(`slack_dm (stub) to ${bot.slackUser}: ${row.reply.slice(0, 80)}`);
-    broadcast({ type: "run_end", run_id: row.run_id });
-  } else broadcast({ type: "commit", ...row });
+function dmReads(log: any[]) {
+  const calls = new Set<string>();
+  const texts: string[] = [];
+  for (const m of log) {
+    if (m.type === "assistant")
+      for (const b of m.message.content)
+        if (b.type === "tool_use" && /^mcp__slack__(slack_)?read_channel$/.test(b.name) && [b.input.channel, b.input.channel_id].includes(ownerSlack)) calls.add(b.id);
+    if (m.type === "user" && Array.isArray(m.message.content))
+      for (const b of m.message.content)
+        if (b.type === "tool_result" && calls.has(b.tool_use_id) && !b.is_error) texts.push(typeof b.content === "string" ? b.content : (b.content ?? []).map((c: any) => c.text ?? "").join(""));
+  }
+  return texts;
+}
+// Tool results arrive JSON-escaped: unescape, then drop markdown marks and whitespace differences before comparing.
+const plain = (s: string) => s.replace(/\\(u[0-9a-f]{4}|.)/gi, (_, c) => (c[0] === "u" ? String.fromCharCode(parseInt(c.slice(1), 16)) : ({ n: "\n", t: "\t" } as Record<string, string>)[c] ?? c)).replace(/[*_~`]/g, "").replace(/\s+/g, " ").trim();
+const told = (result: string, brief: string) => {
+  const start = plain(brief.split("\n").find((l) => l.trim()) ?? "").slice(0, 40);
+  return !!start && plain(result).includes(start);
+};
+
+// Where a committed message goes. web: the chat page over SSE. slack_dm: the page shows it too, and it goes
+// to the owner's DM, through the narrow send run in real mode; fake Slack's stub (data/slack_dm.jsonl) counts as sent
+// at once. Its bookmark moves are applied only when the outcome is sent.
+async function deliver(row: { run_id: string; reply: string; target: string } & Record<string, unknown>) {
+  broadcast({ type: "commit", ...row });
+  if (row.target !== "slack_dm") return;
+  let status = "sent";
+  if (realSlack) status = (await runSend(connectors.slack, "mcp__slack__slack_send_message", { channel_id: ownerSlack, message: row.reply })).status;
+  else {
+    fs.appendFileSync(path.join(dataDir, "slack_dm.jsonl"), JSON.stringify({ at: new Date().toISOString(), to: ownerSlack, text: row.reply }) + "\n");
+    console.log(`slack_dm (stub) to ${ownerSlack}: ${row.reply.slice(0, 80)}`);
+  }
+  transaction(() => {
+    db.prepare("UPDATE outbox SET delivery_status = ? WHERE run_id = ?").run(status, row.run_id);
+    if (status === "sent") moveBookmarks(JSON.parse((db.prepare("SELECT bookmarks FROM outbox WHERE run_id = ?").get(row.run_id) as { bookmarks: string }).bookmarks ?? "[]"));
+  });
 }
 
 // ---- Scheduler -----------------------------------------------------------------------------------
@@ -505,14 +550,17 @@ function wakePrompt(rows: Row[]) {
 
 // A timer run's message: a late notice when it fired late, then how this run reaches the owner, then the
 // SKILL.md of each skill the timer names, then the timer's own prompt.
-function timerPrompt(p: TimerPayload) {
+function timerPrompt(p: TimerPayload, unsettled: Unsettled[]) {
   const late =
     p.fired_at - p.scheduled_at > grace
       ? `[Scheduled for ${stamp(p.scheduled_at, bot.timezone)}; running late at ${stamp(p.fired_at, bot.timezone)} (Mac was asleep/offline). Mention briefly that this is late.]\n`
       : "";
   const how = `[${p.kind === "routine" ? "Routine" : "Follow-up"} "${p.name}". ${bot.owner} isn't in the chat: call notify_owner only when there is something worth telling them; if nothing changed, finish without calling it.]`;
+  const cut = unsettled
+    .map((r) => `[Your brief from ${stamp(r.created_at, bot.timezone)} may not have reached ${bot.owner}'s Slack DM: its send was cut off. Read the DM (channel ${ownerSlack}) since ${new Date(r.created_at).toISOString().slice(0, 16)}Z before writing this brief, and leave out what it already told them.]\n`)
+    .join("");
   const skills = (p.skills ?? []).map((n) => `${skillLead(bot.owner)}\n<skill name="${n}">\n${fs.readFileSync(skillFile(botDir, n), "utf8").trim()}\n</skill>\n`).join("");
-  return `${late}${how}\n${skills}${p.prompt}`;
+  return `${late}${how}\n${cut}${skills}${p.prompt}`;
 }
 
 // On start and every TIMER_POLL_MS (10 s); after the Mac sleeps, the first tick on wake catches up.
@@ -531,13 +579,13 @@ function snapshot() {
   const events = db.prepare("SELECT payload, status, error, created_at FROM events WHERE source = 'chat' ORDER BY id DESC LIMIT 40").all() as any[];
   const replies = db
     .prepare(
-      `SELECT reply, meta, COALESCE((SELECT MAX(created_at) FROM events WHERE run_id = outbox.run_id AND source = 'chat'), created_at) AS created_at
-       FROM outbox WHERE target = 'web' ORDER BY id DESC LIMIT 40`,
+      `SELECT reply, meta, target, COALESCE((SELECT MAX(created_at) FROM events WHERE run_id = outbox.run_id AND source = 'chat'), created_at) AS created_at
+       FROM outbox ORDER BY id DESC LIMIT 40`,
     )
     .all() as any[];
   const messages = [
     ...events.map((e) => ({ who: "you", text: JSON.parse(e.payload).text, status: e.status, error: e.error, at: e.created_at })),
-    ...replies.map((r) => ({ who: "bot", reply: r.reply, meta: JSON.parse(r.meta), at: r.created_at })),
+    ...replies.map((r) => ({ who: "bot", reply: r.reply, meta: { ...JSON.parse(r.meta), target: r.target }, at: r.created_at })),
   ]
     .sort((a, b) => a.at - b.at)
     .slice(-40);
