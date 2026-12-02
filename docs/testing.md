@@ -566,6 +566,16 @@ times.
 - **Not run:** `npm run real` (the owner starts the baseline). A source whose Slack server didn't
   connect, untested as before.
 
+**Real Slack, first baseline runs (2026-12-02):** two chats on `npm run real` (read-only, `data/real/`):
+only read tools, `rolled` and `memory` logged, `test/stats.ts` peaks 24.3k and 25.0k, the follow-up
+resumed the session; real per-bot memory unchanged. A `slack_read_channel` on a DM failed with
+`execution_failed: channel_not_found …`, which the known-answer check (matched at the start) would
+have taken for a failed read in a brief. With fake Slack's read errors in that form, the
+`not_in_channel` and `timeout-alerts` tests failed ("Couldn't read Slack"); after the check allows the
+prefix, 3/3 each; Slack down still freezes the bookmark (1/1); scenario 14 (private channel) 3/3.
+The first answer said "nothing waiting on you" from two searches; asked, it said it read no channel
+in full and that the claim was "weaker than I made it sound".
+
 What the rounds found:
 
 - **Harness bugs, not the bot:** links read with escaped slashes (a false 3/17); fake links shaped like

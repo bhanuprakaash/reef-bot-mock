@@ -317,7 +317,9 @@ session lasts only for a burst of it.
   - **Not in group 5:** `delivery_status` / `maybe_sent` for a brief whose delivery is unclear
     (group 9, with real Slack sends), an `on_quiet` setting, a silent memory pass after the reply
     (item 31). Real Slack's error prefixes (the known answers) and whether its server reports
-    `connected` at init are untested.
+    `connected` at init are untested. Real Slack's errors start `execution_failed: ` before the code
+  (`execution_failed: channel_not_found …`, seen 2026-12-02 on `npm run real`); the known-answer check
+  allows that prefix, and fake Slack's read errors use the same form.
 
 Cost notes: `total_cost_usd` is the chat's running total, so a reply's cost is the difference.
 Caching across runs: the SDK caches tools and the system prompt for 1 hour, so a new session within
