@@ -182,7 +182,7 @@ async function run(runId: string, rows: Row[]) {
         return label ? { say: label, reply: r.reply, timer: true } : { say: r.prompt, reply: r.reply };
       });
     const open = timer ? openItems() : [];
-    const { sessionId, log, result } = await runTurn({
+    const { sessionId, log, result, rolled } = await runTurn({
       bot,
       botDir,
       memoryDir,
@@ -206,7 +206,9 @@ async function run(runId: string, rows: Row[]) {
     });
     // total_cost_usd is the session's running total: subtract only when the session was resumed.
     const usd = (result?.total_cost_usd ?? 0) - (sessionId === prev?.id ? prev.usd : 0);
-    fs.appendFileSync(runsFile, JSON.stringify({ at: new Date().toISOString(), run_id: runId, source: rows[0].source, session: sessionId, prompt, memoryMode, model: bot.model, usd, log }) + "\n");
+    // memory: bytes per file after the run, to measure growth (test/stats.ts).
+    const memory = { shared: bytes(sharedDir), bot: bytes(memoryDir) };
+    fs.appendFileSync(runsFile, JSON.stringify({ at: new Date().toISOString(), run_id: runId, source: rows[0].source, session: sessionId, prompt, memoryMode, model: bot.model, usd, rolled, memory, log }) + "\n");
     if (abort.signal.aborted) throw new Error("stopped");
     if (result?.subtype !== "success") throw new Error(result?.subtype ?? "no result");
     if (result.is_error) throw new Error(result.result || "error");
@@ -250,6 +252,9 @@ async function run(runId: string, rows: Row[]) {
   if (!committed.text) return broadcast({ type: "run_end", run_id: runId }); // silent: nothing posted, the page stops its status line
   deliver({ run_id: runId, reply: committed.text, target: timer?.target ?? "web", ...committed.meta });
 }
+
+const bytes = (dir: string) =>
+  Object.fromEntries((fs.readdirSync(dir, { recursive: true }) as string[]).filter((f) => f.endsWith(".md")).sort().map((f) => [f, fs.statSync(path.join(dir, f)).size]));
 
 const firstWindow = 86_400_000;
 function bookmarksBlock(started: number) {

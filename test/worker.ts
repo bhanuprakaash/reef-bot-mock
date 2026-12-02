@@ -216,6 +216,60 @@ const statusSeen = (s: { msgs: any[] }, re: RegExp) => s.msgs.some((m) => m.type
 
 const tests: [string, () => Promise<void>][] = [
   [
+    "metrics: a run's row has rolled and memory (bytes per file, shared and bot)",
+    async () => {
+      const f = folders();
+      const s = await start(f);
+      await s.post("/chat", { id: "m", text: "Who is Priya?" });
+      await s.next("commit");
+      const [row] = runs(f);
+      assert.equal(row.rolled, false);
+      const bytes = (dir: string) => Object.fromEntries(fs.readdirSync(dir).filter((n) => n.endsWith(".md")).map((n) => [n, fs.statSync(path.join(dir, n)).size]));
+      assert.deepEqual(row.memory, { shared: bytes(f.shared), bot: bytes(f.memory) });
+      s.kill();
+    },
+  ],
+  [
+    "stats: peak tokens per run, runs over ROLL_TOKENS and memory growth by day, from a runs.jsonl with old and new rows",
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-stats-"));
+      temps.push(dir);
+      const call = (input: number, read: number, write: number) => ({ type: "assistant", message: { usage: { input_tokens: input, cache_read_input_tokens: read, cache_creation_input_tokens: write } } });
+      const file = path.join(dir, "runs.jsonl");
+      fs.writeFileSync(
+        file,
+        [
+          { at: "2026-11-30T09:00:00.000Z", source: "chat", log: [call(10, 5000, 1000), call(20, 6000, 500)] },
+          { at: "2026-12-01T03:00:00.000Z", source: "timer", rolled: false, memory: { shared: { "me.md": 100, "people.md": 300 }, bot: { "loops.md": 50 } }, log: [call(5, 30000, 15000), call(5, 41000, 100)] },
+          { at: "2026-12-01T10:00:00.000Z", source: "chat", rolled: true, memory: { shared: { "me.md": 120, "people.md": 400 }, bot: { "loops.md": 80, "done.md": 20 } }, log: [call(10, 7000, 0)] },
+          { at: "2026-12-02T10:00:00.000Z", source: "chat", rolled: false, memory: { shared: { "me.md": 120, "people.md": 500 }, bot: { "loops.md": 90, "done.md": 20 } }, log: [] },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join("\n") + "\n",
+      );
+      const { execFileSync } = await import("node:child_process");
+      const out = execFileSync("node", [path.join(root, "test", "stats.ts"), file], { env: { ...process.env, ROLL_TOKENS: "40000" }, encoding: "utf8" });
+      assert.equal(
+        out,
+        [
+          `${file}: 4 runs, 1 over ROLL_TOKENS (40000)`,
+          "",
+          "Peak tokens per run (max over its model calls):",
+          "2026-11-30 09:00  chat           6520",
+          "2026-12-01 03:00  timer         45005  over",
+          "2026-12-01 10:00  chat  rolled   7010",
+          "2026-12-02 10:00  chat              0",
+          "",
+          "Memory by day (bytes, the day's last run):",
+          "day         shared    bot  me.md",
+          "2026-12-01     520    100    120",
+          "2026-12-02     620    110    120",
+          "",
+        ].join("\n"),
+      );
+    },
+  ],
+  [
     "shared memory: an older bot's me.md and people.md move to the shared folder on start; the rest stay",
     async () => {
       const f = folders();
