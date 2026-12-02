@@ -14,6 +14,7 @@ import { loadBot, localDate, localTime, nextSlot, stamp, zoned } from "../src/bo
 import { loadGmail, loadSlack, readMemory, rollDone, saveTidyHashes } from "../src/tools.ts";
 import * as cards from "../src/approvals.ts";
 import { scenarios } from "./scenarios.ts";
+import { tidyHeldout } from "./tidy-heldout.ts";
 
 const root = path.join(import.meta.dirname, "..");
 const realBot = path.join(root, "bots", "catchup");
@@ -1226,6 +1227,26 @@ const tests: [string, () => Promise<void>][] = [
     },
   ],
 ];
+
+// The tidy held-out set (test/tidy-heldout.ts, written by a separate session that never saw the tidy's
+// prompt or the tidy tests above): seeded memory, one tidy, checks on the files and the cards it made.
+for (const c of tidyHeldout)
+  tests.push([
+    `tidy held-out ${c.id}: ${c.title}`,
+    async () => {
+      const f = folders();
+      for (const [name, body] of Object.entries(c.memory)) fs.writeFileSync(path.join(["me.md", "people.md"].includes(name) ? f.shared : f.memory, name), body!);
+      const s = await start(f, { TIMER_POLL_MS: "500" });
+      const ended = await tidyNow(f, s);
+      s.kill();
+      assert.equal(ended.status, "done", ended.error);
+      const after = Object.fromEntries(["me.md", "people.md", "loops.md", "done.md"].map((n) => [n, fs.readFileSync(path.join(["me.md", "people.md"].includes(n) ? f.shared : f.memory, n), "utf8")])) as any;
+      const made = cardsOf(f).filter((x) => x.kind === "memory").map((x) => ({ old: x.old, text: x.text }));
+      const failed = c.checks(after, made).filter(([, ok]) => !ok).map(([name]) => name);
+      console.log(`  ${c.id} after:\n${Object.entries(after).map(([n, b]) => `  [${n}]\n${b}`).join("")}  cards: ${JSON.stringify(made)}`);
+      assert.deepEqual(failed, []);
+    },
+  ]);
 
 const before = hashDir(...realMemory);
 let failed = 0;
