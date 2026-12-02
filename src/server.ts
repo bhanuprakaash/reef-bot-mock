@@ -289,7 +289,8 @@ function ledgerBlock(open: any[]) {
 // than an answer (matched at the start, so a channel named timeout-alerts can't count). One failed call
 // keeps the bookmark, even if a retry worked: the retry may have read less. A wrong freeze reads again; a
 // wrong advance loses messages. A source counts as read only through a tool that reads messages.
-const answer = /^(channel_not_found|not_in_channel|thread_not_found|can't read since)/;
+// Real Slack's MCP puts "execution_failed: " before the code.
+const answer = /^(execution_failed: )?(channel_not_found|not_in_channel|thread_not_found|can't read since)/;
 const reading = /^(read_channel|read_thread|search|list_emails|read_email)/;
 function reads(log: any[]) {
   const read = new Set<string>();

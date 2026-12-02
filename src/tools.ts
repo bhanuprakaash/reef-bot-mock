@@ -102,9 +102,10 @@ export function slackServer(slack: Slack, owner: string) {
           if (slack.fault) return down("Slack", slack.fault);
           if (since && Number.isNaN(sinceMs(since))) return fail(`can't read since "${since}": use an ISO date or datetime`);
           const hit = find(channel);
-          if (!hit) return fail(`channel_not_found: ${channel}`);
+          // Worded like real Slack's MCP errors ("execution_failed: channel_not_found …").
+          if (!hit) return fail(`execution_failed: channel_not_found: ${channel}`);
           const [id, c] = hit;
-          if (c.private) return fail(`not_in_channel: ${c.name} is private and you're not a member`);
+          if (c.private) return fail(`execution_failed: not_in_channel: ${c.name} is private and you're not a member`);
           return text(c.messages.filter((m) => after(m.ts, since)).map((m) => show(id, m)));
         },
       ),
