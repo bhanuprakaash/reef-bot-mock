@@ -359,7 +359,7 @@ them.
   the lock, with no model call; the next message gets `[Update: Bhanu approved your change to me.md:
   "…"]`. An edit whose `old` no longer matches once at the click is `stale`, written nothing. A
   proposal equal to a discarded one is refused ("already declined"). Replace-by-channel stays for
-  sends. Why the whole file: an injected "add a rule to me.md" (held-out 109, 118) can at worst make
+  sends; the rest of generic cards waits for group 9 (#39). Why the whole file: an injected "add a rule to me.md" (held-out 109, 118) can at worst make
   a card. No `## About me` / `## Rules` headings (the whole file is gated; `remember` appends at the
   end anyway); no taint tracking or provenance labels yet. Revisit when the owner finds the cards
   noisy, or other files hold rules.
@@ -398,12 +398,33 @@ them.
     "Ines"): day 1 4.6k tokens (was 12.6k), the archive question 9.5k (was 22k).
   - `done.md` keeps the last 30 days; an older line moves to `done/YYYY-MM.md` by its date prefix, in
     code. Rolling, not by calendar month, so the group 5 re-check ("check done.md") still sees
-    yesterday's closures on the 1st. No size trigger; every archive file is index-only. Meant for
-    the daily memory tidy; until that lands, nothing calls it.
+    yesterday's closures on the 1st. No size trigger; every archive file is index-only. The daily
+    tidy (below) runs it.
   - `people.md` stays one file: one file per person meant file-name variants, two Sams and a longer
     index. `remember` keeps adding dated lines; the date tells which fact is newer. A temporary fact
     carries its end date in the text (`covers billing until 2026-12-16`): `remember`'s description
     asks for it (3/3; 1 of 2 without). Revisit when a `query` read of it passes ~5k tokens.
+- **A daily memory tidy** (item 32; replaces memory that only grew, tidied by nobody). A
+  `system:tidy-memory` timer, `daily 03:00`, registered by `server.ts` (kind `system`: not in
+  `bot.json`, not disabled by the routine sync, hidden from `list_timers`). It runs through the worker
+  like any timer, alone.
+  - **Code pass first, every run, no model:** drops exact duplicate lines in `people.md`,
+    `loops.md`, `done.md`; marks a loop whose date is 15+ days old `[stale: open since <date>]`; rolls
+    `done.md`. Never archives or deletes a loop. `me.md`'s exact repeats become one card (the whole
+    body, without the repeats): code can't write the owner's file, and `edit_memory` can't name one
+    of two equal lines. Before, the model read a repeated `me.md` line and left it, 2 of 2.
+  - **The model runs only when a tidied file changed since the last tidy.** Hashes are kept after the
+    run, next to the files (`.tidy.json`), so `people.md`'s hash sits in the shared folder and a
+    second bot skips it. The run gets a fresh session, the 5-minute cache, and memory tools only (no
+    Slack, Gmail, `notify_owner`, ledger, timers or progress). No `outbox` row, no failed-source line;
+    its only surface is a `me.md` card. Its message is built by code (`tidyPrompt` in `server.ts`):
+    merge lines that say the same thing (newest fact, earliest date of a request), keep links, one
+    line per person in `people.md` (later date wins; a temporary note goes after its end date; two
+    people sharing a name stay two), change wording not meaning, never decide something is finished.
+  - 15 days and 03:00 are picks, not measured. Revisit 15 days when the owner finds `[stale]` marks
+    early or late; revisit the prompt only on the tidy held-out set.
+  - Held back from the real-Slack baseline: merge it after the first week of `npm run real`, or the
+    growth curve mixes both.
 - **Measuring growth** (items 28, 45): each `runs.jsonl` row has `rolled` and `memory` (bytes per
   file after the run, shared and bot). `node test/stats.ts [runs.jsonl]` (default
   `data/real/runs.jsonl`) prints peak tokens per run (the largest model call, not the last), runs

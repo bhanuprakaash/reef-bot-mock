@@ -44,7 +44,7 @@ src/tools.ts       fake Slack and Gmail, memory, progress, timer and notify_owne
 src/server.ts      chat server: message inbox and timers (bot.db), scheduler, one worker, SSE stream, approval cards, run log
 src/proxy.ts       capture proxy
 index.html         chat page
-test/              scenarios.ts (tuning), heldout.ts, run.ts (runner, checks, judge), worker.ts (server, timers, memory), stats.ts
+test/              scenarios.ts (tuning), heldout.ts, run.ts (runner, checks, judge), worker.ts (server, timers, memory, tidy), tidy-heldout.ts, stats.ts
 fixtures/          fake Slack and Gmail snapshots
 docs/              design, testing, lessons, research
 ```
