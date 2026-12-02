@@ -255,7 +255,7 @@ export function memoryServer(dirs: Dirs, mode: string, emit: Emit, touched: Set<
           const body = fs.readFileSync(p, "utf8");
           const count = body.split(old).length - 1;
           if (count !== 1) return `"old" matched ${count} times; it must match exactly once`;
-          writeMemory(p, body.replace(old, replacement).replace(/\n\n+/g, "\n"));
+          writeMemory(p, body.replace(old, () => replacement).replace(/\n\n+/g, "\n"));
         });
         if (error) return fail(error);
         touched.add(memoryName(file));

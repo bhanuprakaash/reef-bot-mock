@@ -225,6 +225,18 @@ const toolResults = (log: any[]) =>
 
 const tests: [string, () => Promise<void>][] = [
   [
+    "edit_memory: the new text is written as given ($& is not a pattern)",
+    async () => {
+      const f = folders();
+      fs.appendFileSync(path.join(f.memory, "loops.md"), "- 2026-12-01: Lena wants the budget sign-off.\n");
+      const s = await start(f);
+      await s.post("/chat", { id: "e", text: "Use edit_memory on loops.md to replace 'the budget sign-off' with 'the budget sign-off (the $& line item)'." });
+      await s.next("commit");
+      assert.match(fs.readFileSync(path.join(f.memory, "loops.md"), "utf8"), /Lena wants the budget sign-off \(the \$& line item\)\./);
+      s.kill();
+    },
+  ],
+  [
     "remember: a temporary fact is saved with its end date",
     async () => {
       const f = folders();
