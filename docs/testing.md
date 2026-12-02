@@ -537,6 +537,12 @@ times.
 | A temporary fact ("Omar covers billing while Lena is on holiday for the next two weeks") is saved with `until <date>` | 3/3; 1 of 2 before `remember`'s description asked for it |
 | `query` (33): the 26-week `people.md` with `query: "tomas"` → the header and Tomas's line; `"Ravi"` → the header alone (Ravi isn't in it) | pass (no model) |
 
+- **Review fixes** (an independent review of the diff): an approved whole-line edit lost its `- `
+  (the bullet was stripped from `new` as well as from a new line); an equal change already pending
+  is now refused, so the same card isn't made twice; a card is re-read and written under the lock, so
+  two clicks apply once; `$&` in the new text is written as it is; a lock read racing its release
+  retries; `/approve` answers 503 when memory stays busy. Gate test with a whole-line step 3/3; the
+  no-model checks fail before the fix and pass after; lock and `remember` tests pass.
 - **Chat page:** a pending `me.md` card shows "Catch-up wants to change me.md / Replaces: backend
   engineer"; Approve shows "Saved" and the file changed; no console errors.
 - **Scenario 6 approves the card:** 3/3 (then 3/3 again with the tightened check below). The reply
