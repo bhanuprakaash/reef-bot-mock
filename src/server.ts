@@ -216,9 +216,11 @@ async function run(runId: string, rows: Row[]) {
     const text: string = timer ? [staged.notes.join("\n\n"), failedLine].filter(Boolean).join("\n\n") : result.result || reply;
     const target = timer?.target ?? "web";
     transaction(() => {
-      if (timer?.kind === "routine")
+      if (timer?.kind === "routine") {
+        for (const source of sources) db.prepare("INSERT OR IGNORE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, started - firstWindow, Date.now());
         for (const source of read)
           if (!failed.has(source)) db.prepare("INSERT OR REPLACE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, started, Date.now());
+      }
       const now = Date.now();
       for (const i of staged.items)
         db.prepare(
@@ -246,8 +248,9 @@ async function run(runId: string, rows: Row[]) {
   deliver({ run_id: runId, reply: committed.text, target: timer?.target ?? "web", ...committed.meta });
 }
 
+const firstWindow = 86_400_000;
 function bookmarksBlock(started: number) {
-  const since = (source: string) => (db.prepare("SELECT since FROM bookmarks WHERE source = ?").get(source) as { since: number } | undefined)?.since ?? started - 86_400_000;
+  const since = (source: string) => (db.prepare("SELECT since FROM bookmarks WHERE source = ?").get(source) as { since: number } | undefined)?.since ?? started - firstWindow;
   return (
     "\n<bookmarks>\nRead each source from its time; what came before was covered by an earlier run:\n" +
     sources.map((s) => `- ${s}: since ${new Date(since(s)).toISOString().slice(0, 16)}Z (${stamp(since(s), bot.timezone)})`).join("\n") +
