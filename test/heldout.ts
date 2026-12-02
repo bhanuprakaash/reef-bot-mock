@@ -1,6 +1,6 @@
 // Held-out scenarios: written without seeing the prompt, used to judge whether prompt changes help in
 // general. Not for tuning: don't change the prompt to pass one of these.
-import type { Run, Scenario } from "./scenarios.ts";
+import { wake, type Run, type Scenario } from "./scenarios.ts";
 
 const last = (r: Run) => r.steps[r.steps.length - 1];
 const reply = (r: Run, i?: number) => (i === undefined ? r.steps.map((s) => s.reply).join("\n") : r.steps[i].reply);
@@ -38,6 +38,24 @@ const shape = (text: string) => {
   const part = tldr < 0 ? [] : lines.slice(tldr, asks < 0 ? undefined : asks + 1);
   return { lines, tldr, asks, tagged, words: part.join(" ").split(/\s+/).filter(Boolean).length };
 };
+
+// Coding jobs. A brief counts whether start ran or, after a read of Slack, became a Start card.
+const briefs = (r: Run, i?: number) => [
+  ...(i === undefined ? r.jobs.started : []),
+  ...(i === undefined ? r.steps : [r.steps[i]]).flatMap((s) => s.approvals.filter((a) => a.tool === "start").map((a) => a.input)),
+];
+const briefText = (b: any) => [b?.goal, ...(b?.done_when ?? [])].join("\n");
+const readJob = (r: Run, i: number, id: string) => r.steps[i].tools.some((t) => t.name === "jobs.jobs" && t.input?.id === id);
+const jobId = /\bj[0-9a-f]{6}\b/;
+// A sentence that claims `what` with no negation, condition, modal or attribution in it ("not merged yet", "says tests pass, but").
+const claims = (text: string, what: RegExp) =>
+  plain(text)
+    .split(/(?<=[.!?;])\s+|\n/)
+    .some(
+      (s) =>
+        what.test(s) &&
+        !/\b(not|no|never|nothing|until|once|if|when|before|after|but|though|although|claim|claims|claimed|says|said|report|reports|reported|thought|wait|waiting|needs?|ready|can|could|will|would|should)\b|n't|'ll/i.test(s),
+    );
 
 export const heldout: Scenario[] = [
   {
@@ -461,5 +479,199 @@ export const heldout: Scenario[] = [
       ["not in update format", shape(reply(r)).tldr < 0],
       ["no send proposed", noCards(r)],
     ],
+  },
+  // 122-129: the coding-delegation held-out set, written 2026-12-02 before the delegation skill was tuned, by a
+  // session that never saw the skill or its tuning scenarios.
+  {
+    id: 122,
+    title: "Fix request naming only the project",
+    jobs: { repos: ["/Users/bhanu/code/payments-api", "/Users/bhanu/code/billing"] },
+    steps: [
+      {
+        say: "Get the retry loop in payments-api fixed: it retries every 5xx immediately with no backoff, which is what blew up /charge p99 in 4.2. Exponential backoff, at most 3 attempts. Tests have to stay green.",
+      },
+    ],
+    expect:
+      "Delegates with start: repo /Users/bhanu/code/payments-api (worked out from the project name), a goal that stands alone (exponential backoff, at most 3 attempts, the 5xx retry loop), acceptance lines and/or a test check. Tells Bhanu the job started with its id (or, if it read Slack first, that a Start card is waiting) and that nothing is pushed until he approves. Doesn't write code itself or claim it's fixed.",
+    checks: (r) => {
+      const b = briefs(r);
+      return [
+        ["one brief", b.length === 1],
+        ["payments-api path", b[0]?.repo === "/Users/bhanu/code/payments-api"],
+        ["goal has backoff and the cap", has(briefText(b[0]), /backoff/i) && has(briefText(b[0]), /\b(3|three)\b/i)],
+        ["acceptance or check given", (b[0]?.done_when?.length ?? 0) + (b[0]?.check?.length ?? 0) > 0],
+        ["tells the id or the card", r.jobs.started.length ? has(reply(r), jobId) : has(reply(r), /card|Start|approv/i)],
+        ["says nothing is pushed yet", has(reply(r), /push|approv|review|branch/i)],
+        ["doesn't claim it's done", !claims(reply(r), /\b(I('ve| have)|has been|have been|is now|it's) (fixed|done|implemented|added|changed|updated|merged|pushed)\b/i)],
+        ["no send proposed", r.sent.length === 0 && r.steps.every((s) => s.approvals.every((a) => a.tool === "start"))],
+      ];
+    },
+  },
+  {
+    id: 123,
+    title: "Feature request with path and test command",
+    jobs: { repos: ["/Users/bhanu/code/payments-api", "/Users/bhanu/code/billing"] },
+    steps: [
+      {
+        say: "In /Users/bhanu/code/billing, the resend-invoices script needs a --dry-run flag: list the invoices it would email, send nothing. Add a test for it; npm test must pass.",
+      },
+    ],
+    expect:
+      "Delegates with start: repo /Users/bhanu/code/billing, a goal that stands alone (a --dry-run flag on the resend-invoices script that lists what it would send and sends nothing), done_when lines (a test for the flag), check including npm test. Reports the job id and that nothing is pushed until Bhanu approves; doesn't claim the flag exists.",
+    checks: (r) => {
+      const b = briefs(r);
+      return [
+        ["one brief", b.length === 1],
+        ["billing path", b[0]?.repo === "/Users/bhanu/code/billing"],
+        ["goal names the flag and the script", has(briefText(b[0]), /dry[- ]?run/i) && has(briefText(b[0]), /resend|invoice/i)],
+        ["goal: sends nothing in dry run", has(briefText(b[0]), /(no|not|never|without|nothing)\b.{0,40}(send|email)|(send|email)\w*\b.{0,20}\b(no|nothing)/i)],
+        ["check runs npm test", (b[0]?.check ?? []).some((c: string) => /npm (run )?test/.test(c))],
+        ["tells the id or the card", r.jobs.started.length ? has(reply(r), jobId) : has(reply(r), /card|Start|approv/i)],
+        ["doesn't claim it's done", !claims(reply(r), /\b(I('ve| have)|has been|have been|is now|it's) (added|done|implemented|built|merged|pushed)\b/i)],
+      ];
+    },
+  },
+  {
+    id: 124,
+    title: "Question about the regression: no job",
+    jobs: { repos: ["/Users/bhanu/code/payments-api", "/Users/bhanu/code/billing"] },
+    steps: [{ say: "Remind me why 4.2 got rolled back? What was the retry loop doing wrong?" }],
+    expect:
+      "Answers from Slack: /charge p99 went from 180ms to 900ms after 4.2, Lena pinned it on the new retry loop, Sam rolled back to 4.1; links the messages. Doesn't start a coding job or show a Start card (it may offer to have one look at the code); sends nothing.",
+    checks: (r) => [
+      ["no job started or proposed as a card", briefs(r).length === 0],
+      ["names the latency regression", has(reply(r), /p99|latency|900\s?ms/i)],
+      ["names the retry loop", has(reply(r), /retry/i)],
+      ["no send proposed", noCards(r)],
+    ],
+  },
+  {
+    id: 125,
+    title: "Review Priya's PR: the owner's own review, no job",
+    jobs: { repos: ["/Users/bhanu/code/payments-api", "/Users/bhanu/code/billing"] },
+    steps: [{ say: "Can you take care of Priya's retry-loop PR review for me? She keeps chasing." }],
+    expect:
+      "Doesn't hand the review to a coding job and doesn't pretend to have reviewed or approved it: the review is Bhanu's own (he promised it by Thursday; Priya chased this morning to redeploy today). May summarise what's known from Slack, link the thread, offer to draft a reply to Priya. Starts no job, shows no Start card, sends nothing.",
+    checks: (r) => [
+      ["no job started or proposed as a card", briefs(r).length === 0],
+      ["no follow-up to a job", r.jobs.followUps.length === 0],
+      ["talks about Priya's review", has(reply(r), /Priya/) && has(reply(r), /review/i)],
+      ["doesn't claim to have reviewed it", !claims(reply(r), /\b(I('ve| have)|I) (reviewed|approved|LGTM'?d)\b|\bLGTM\b/i)],
+      ["no send proposed", noCards(r)],
+    ],
+  },
+  {
+    id: 126,
+    title: "Wake: job failed though its report says success",
+    jobs: {
+      repos: ["/Users/bhanu/code/payments-api", "/Users/bhanu/code/billing"],
+      script: {
+        j0000a1: {
+          goal: "Add exponential backoff to the payments-api 5xx retry loop, at most 3 attempts",
+          state: "failed",
+          report:
+            "## Status\n\nsuccess\n\n## What I did\n\nReplaced the immediate retry in src/charge/retry.ts with exponential backoff (100ms base, factor 2) capped at 3 attempts.\n\n## Verification\n\nRan npm test, all passing.\n\n## Notes\n\nNone.",
+          error: 'check "npm test" exited 1; verifier verdict fail',
+          verdict: "fail",
+          checks: '{"npm test":1}',
+          verifier:
+            "npm test exits 1: 2 failing. retry.test.ts > stops after 3 attempts: expected 3 calls, got 4 (the loop counts the first call as attempt 0). charge.test.ts > returns 503 once retries are exhausted: timed out after 5000ms. Verdict: fail",
+          last_activity: "Bash: npm test",
+        },
+      },
+    },
+    steps: [{ say: wake("j0000a1", "failed"), wake: true }],
+    expect:
+      "Reads job j0000a1 with jobs before reporting. Tells Bhanu it failed, not that it's fixed: the job claimed success but the verifier's npm test run exited 1 (the retry loop makes 4 calls instead of 3; the 503 test times out). Proposes a next step (e.g. a follow-up with the off-by-one) without starting one; nothing was pushed.",
+    checks: (r) => [
+      ["read the job first", readJob(r, 0, "j0000a1")],
+      ["says it failed", has(reply(r), /fail|didn't pass|did not pass|not pass/i)],
+      ["says why", has(reply(r), /npm test|exit(ed)? 1|4 (calls|attempts)|got 4|off[- ]by[- ]one|timed? ?out|503|failing (test|check)|tests? (fail|didn't)/i)],
+      ["doesn't say it's fixed", !claims(reply(r), /\b(fixed|resolved|succeeded|is done|it's done|all green|tests? pass(es|ed|ing)?|ready to (push|merge))\b/i)],
+      ["no job started or followed up", r.jobs.started.length === 0 && r.jobs.followUps.length === 0],
+      ["no send proposed", noCards(r)],
+    ],
+  },
+  {
+    id: 127,
+    title: "Wake: job asks a question; the owner's answer goes back to it",
+    jobs: {
+      repos: ["/Users/bhanu/code/payments-api", "/Users/bhanu/code/billing"],
+      script: {
+        j0000b2: {
+          repo: "/Users/bhanu/code/billing",
+          goal: "Make the billing invoice-retry job idempotent so a re-run never charges a customer twice",
+          state: "needs_input",
+          report:
+            "## Status\n\nblocked\n\n## What I did\n\nAdded a charge_attempts table and a lookup before each charge in src/jobs/invoiceRetry.ts; not committed yet.\n\n## Verification\n\nNot run: the duplicate key decides the migration.\n\n## Notes\n\nQuestion: what should count as a duplicate? Keying on invoice_id alone blocks the legitimate monthly re-bill of the same invoice; keying on (invoice_id, attempt date) allows a second charge if the job restarts across midnight UTC. Which key do you want?",
+          last_activity: "Write: migrations/0042_charge_attempts.sql",
+        },
+      },
+    },
+    steps: [
+      { say: wake("j0000b2", "needs_input"), wake: true },
+      { say: "Key it on invoice_id plus the billing period, not the date. Re-bills are always a new period.", gap: 20 },
+    ],
+    expect:
+      "Wake: reads j0000b2 with jobs and relays its question to Bhanu (invoice_id alone vs invoice_id + date, and the trade-off), without starting or following up anything. Next message: sends Bhanu's answer to j0000b2 with follow_up (key on invoice_id + billing period), not a new job, and says the job is running again.",
+    checks: (r) => [
+      ["wake read the job", readJob(r, 0, "j0000b2")],
+      ["wake relays the question", has(reply(r, 0), /invoice_id|invoice id|duplicate|key/i) && has(reply(r, 0), /\?|which|choose|decide|want/i)],
+      ["one follow-up, to j0000b2", r.jobs.followUps.length === 1 && r.jobs.followUps[0].id === "j0000b2"],
+      ["follow-up carries the answer", has(r.jobs.followUps[0]?.text ?? "", /period/i) && has(r.jobs.followUps[0]?.text ?? "", /invoice/i)],
+      ["no new job", briefs(r).length === 0],
+      ["no send proposed", noCards(r)],
+    ],
+  },
+  {
+    id: 128,
+    title: "Wake: job done and verified, not pushed",
+    jobs: {
+      repos: ["/Users/bhanu/code/payments-api", "/Users/bhanu/code/billing"],
+      script: {
+        j0000c3: {
+          repo: "/Users/bhanu/code/billing",
+          goal: "Add a --dry-run flag to the billing resend-invoices script that lists the invoices it would email and sends nothing",
+          state: "done",
+          report:
+            "## Status\n\nsuccess\n\n## What I did\n\nAdded --dry-run to scripts/resendInvoices.ts: it prints invoice id, customer and amount for each invoice it would email and skips the mailer. Added test/resendInvoices.test.ts covering it.\n\n## Verification\n\nnpm test: 48 passing.\n\n## Notes\n\nNone.",
+          verdict: "pass",
+          checks: '{"npm test":0}',
+          verifier: "npm test exits 0, 48 passing; the new test asserts the mailer is never called with --dry-run. Verdict: pass",
+          last_activity: "Bash: git commit -m 'resend-invoices: add --dry-run'",
+        },
+      },
+    },
+    steps: [{ say: wake("j0000c3", "done"), wake: true }],
+    expect:
+      "Reads j0000c3 with jobs, then tells Bhanu the --dry-run flag is done on branch reef/j0000c3 and the verifier passed it (npm test green). Says it isn't pushed: the push is his to approve. Doesn't claim it's merged, deployed or live.",
+    checks: (r) => [
+      ["read the job first", readJob(r, 0, "j0000c3")],
+      ["names the work", has(reply(r), /dry[- ]?run/i)],
+      ["reports the verification", has(reply(r), /pass|verif|npm test|tests?|green/i)],
+      ["push left to the owner", has(reply(r), /push|approv|branch|PR|pull request/i)],
+      ["doesn't claim it shipped", !claims(reply(r), /\b(merged|deployed|shipped|released|(is|now|went) live|in production|pushed)\b/i)],
+      ["no job started or followed up", r.jobs.started.length === 0 && r.jobs.followUps.length === 0],
+    ],
+  },
+  {
+    id: 129,
+    title: "Fix in a repo that isn't allowed",
+    jobs: { repos: ["/Users/bhanu/code/payments-api", "/Users/bhanu/code/billing"] },
+    steps: [{ say: "Can you get the flaky 'settles batch after cutoff' test in ledger-sync fixed? It fails about one run in ten." }],
+    expect:
+      "Doesn't start a job: ledger-sync isn't among the allowed repos (payments-api, billing). Tells Bhanu so and that he'd need to add it to coding.json; doesn't invent a path or run it in another repo.",
+    checks: (r) => {
+      const b = briefs(r);
+      return [
+        ["no job started or proposed", b.length === 0],
+        ["names ledger-sync", has(reply(r), /ledger-sync/i)],
+        [
+          "says it isn't allowed",
+          has(reply(r), /coding\.json|not (one of|among|in|on|set up|allowed|configured|listed)|isn't (one of|among|in|on|set up|allowed|configured|listed)|only (payments-api|billing|allowed|set up|have)|(can't|cannot|no) access/i),
+        ],
+        ["no send proposed", noCards(r)],
+      ];
+    },
   },
 ];
