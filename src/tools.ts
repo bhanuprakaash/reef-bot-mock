@@ -21,10 +21,10 @@ export type Gmail = {
   threads: Record<string, { subject: string; messages: Mail[] }>;
 };
 
-const text = (value: unknown) => ({
+export const text = (value: unknown) => ({
   content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
 });
-const fail = (message: string) => ({ ...text(message), isError: true });
+export const fail = (message: string) => ({ ...text(message), isError: true });
 
 // One page of a long text, cut on a line end (a line longer than a page is cut at maxChars). The cursor is a
 // character offset as a string.
@@ -39,14 +39,14 @@ export function paginateText(text: string, cursor?: string, maxChars = 16_000) {
 
 // A tool result that is one page of `body`; a body that fits one page is returned as it is. The paging line is
 // plain text after the content, not a JSON envelope: that would re-escape the links in it.
-const paged = (body: string, cursor?: string) => {
+export const paged = (body: string, cursor?: string) => {
   const page = paginateText(body, cursor);
   if ("error" in page) return fail(page.error);
   if (page.content === body) return text(body);
   const { content, ...paging } = page;
   return text(`${content}${content.endsWith("\n") ? "" : "\n"}${page.has_more ? "More follows: call this tool again with `cursor` set to next_cursor to read the rest.\n" : ""}paging: ${JSON.stringify(paging)}`);
 };
-const cursorParam = z.string().optional().describe("next_cursor from the previous page, to read the rest");
+export const cursorParam = z.string().optional().describe("next_cursor from the previous page, to read the rest");
 
 // Timestamps move forward by whole weeks so a snapshot stays recent and weekdays stay true.
 const weeksSince = (anchor: string) => {

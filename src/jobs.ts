@@ -1,0 +1,355 @@
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
+import { cursorParam, fail, paged, text } from "./tools.ts";
+
+const root = path.join(import.meta.dirname, "..");
+const maxRunning = 3;
+
+// coding.json, one file for every bot: { "repos": ["/abs/path"], "model": "sonnet", "verifierModel": "opus" }.
+type Coding = { repos: string[]; model: string };
+const codingFile = () => process.env.CODING ?? path.join(root, "coding.json");
+const loadCoding = (): Coding | undefined => (fs.existsSync(codingFile()) ? JSON.parse(fs.readFileSync(codingFile(), "utf8")) : undefined);
+const notSetUp = `Coding isn't set up: there is no coding.json (${codingFile()}) listing the repos a job may use and its model.`;
+const real = (p: string) => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+};
+
+const briefShape = {
+  goal: z.string().describe("what the job must achieve, written so it needs no other context"),
+  repo: z.string().describe("absolute path of the repository; only repos the owner listed in coding.json are allowed"),
+  ref: z.string().optional().describe("branch, tag or commit to start from; default the repo's current HEAD"),
+  paths_forbidden: z.array(z.string()).optional().describe("paths the job must not change"),
+  done_when: z.array(z.string()).optional().describe("acceptance lines: what must be true when it is done"),
+  check: z.array(z.string()).optional().describe("commands that prove it, e.g. npm test"),
+  limits: z.object({ minutes: z.number().optional(), usd: z.number().optional() }).optional().describe("stop the job after this many minutes or dollars"),
+};
+type Brief = z.infer<z.ZodObject<typeof briefShape>>;
+
+type Job = {
+  id: string; start_key: string; brief: string; repo: string; state: string; session_id: string | null; worktree: string; branch: string; base: string;
+  run_no: number; usd: number; last_activity: string | null; report: string | null; error: string | null; created_at: number; updated_at: number; last_event_at: number;
+};
+
+const reportRule =
+  "Commit your work on the current branch; never push (the owner pushes after review). End your final message with a report under exactly these headings: ## Status (one of: success, partial, blocked), ## What I did, ## Verification, ## Notes. If you need the owner's answer to go on, set Status to blocked and put the question under Notes.";
+const restarted = `The server restarted while you were working. Continue where you left off. ${reportRule}`;
+
+const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "pipe"] });
+const gitError = (e: any) => String(e.stderr || e.message).trim();
+const short = (s: unknown, n: number) => String(s).replace(/\s+/g, " ").slice(0, n);
+const age = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)}s` : ms < 3_600_000 ? `${Math.round(ms / 60_000)}m` : ms < 172_800_000 ? `${Math.round(ms / 3_600_000)}h` : `${Math.round(ms / 86_400_000)}d`);
+
+type Run = { ac: AbortController; reason?: "stopped" | "stuck" | "limited" };
+
+export function openJobs(dataDir: string) {
+  const db = new DatabaseSync(path.join(dataDir, "jobs.db"));
+  db.exec(`
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS jobs (
+      id TEXT PRIMARY KEY, start_key TEXT UNIQUE NOT NULL, brief TEXT NOT NULL, repo TEXT NOT NULL, state TEXT NOT NULL, session_id TEXT,
+      worktree TEXT NOT NULL, branch TEXT NOT NULL, base TEXT NOT NULL, run_no INTEGER NOT NULL DEFAULT 1, usd REAL NOT NULL DEFAULT 0,
+      last_activity TEXT, report TEXT, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_event_at INTEGER NOT NULL
+    );
+  `);
+  fs.mkdirSync(path.join(dataDir, "jobs"), { recursive: true });
+  const logFile = (id: string) => path.join(dataDir, "jobs", `${id}.log`);
+  const get = (id: string) => db.prepare("SELECT * FROM jobs WHERE id = ?").get(id) as Job | undefined;
+  const running = () => (db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE state = 'running'").get() as { n: number }).n;
+  const update = (id: string, cols: Record<string, unknown>) =>
+    db.prepare(`UPDATE jobs SET ${Object.keys(cols).map((k) => `${k} = ?`).join(", ")}, updated_at = ? WHERE id = ?`).run(...(Object.values(cols) as any[]), Date.now(), id);
+  const log = (id: string, line: string) => fs.appendFileSync(logFile(id), `${new Date().toISOString().slice(11, 19)} ${line}\n`);
+  const aborts = new Map<string, Run>();
+
+  const prompt = (j: Job) => {
+    const b: Brief = JSON.parse(j.brief);
+    const list = (title: string, items?: string[]) => (items?.length ? `${title}\n${items.map((i) => `- ${i}`).join("\n")}` : "");
+    return [
+      `Goal: ${b.goal}`,
+      `You work in a git worktree of ${j.repo} on branch ${j.branch}, started from ${b.ref ?? "HEAD"} (${j.base.slice(0, 12)}).`,
+      list("Do not change these paths:", b.paths_forbidden),
+      list("Done when:", b.done_when),
+      list("Check your work with:", b.check),
+      b.limits ? `Limits: ${[b.limits.minutes && `${b.limits.minutes} minutes`, b.limits.usd && `$${b.limits.usd}`].filter(Boolean).join(", ")}.` : "",
+      reportRule,
+    ].filter(Boolean).join("\n\n");
+  };
+
+  // Queued jobs start, oldest first, while fewer than maxRunning run.
+  function pump() {
+    for (const j of db.prepare("SELECT * FROM jobs WHERE state = 'queued' ORDER BY created_at, rowid LIMIT ?").all(Math.max(0, maxRunning - running())) as Job[]) launch(j, prompt(j));
+  }
+
+  function launch(j: Job, words: string, resume?: string) {
+    update(j.id, { state: "running", error: null, last_event_at: Date.now() });
+    const run: Run = { ac: new AbortController() };
+    aborts.set(j.id, run);
+    runJob(j, words, resume, run)
+      .catch((err) => update(j.id, { state: "failed", error: String(err?.message ?? err) }))
+      .finally(() => {
+        aborts.delete(j.id);
+        pump();
+      });
+  }
+
+  async function runJob(j: Job, words: string, resume: string | undefined, run: Run) {
+    const coding = loadCoding();
+    if (!coding) throw new Error(notSetUp);
+    const brief: Brief = JSON.parse(j.brief);
+    const started = Date.now();
+    const stuckMs = Number(process.env.STUCK_MIN ?? 15) * 60_000;
+    let last = started;
+    let result: any;
+    let limited = false;
+    let thrown: string | undefined;
+    const watch = setInterval(() => {
+      const reason = Date.now() - last > stuckMs ? "stuck" : brief.limits?.minutes && Date.now() - started > brief.limits.minutes * 60_000 ? "limited" : undefined;
+      if (reason && !run.reason) {
+        run.reason = reason;
+        run.ac.abort();
+      }
+    }, 1000);
+    const H = os.homedir();
+    try {
+      const q = query({
+        prompt: words,
+        options: {
+          cwd: j.worktree,
+          model: coding.model,
+          resume,
+          title: `job ${j.id}`,
+          abortController: run.ac,
+          settingSources: ["user", "project", "local"],
+          permissionMode: "acceptEdits",
+          env: { PATH: process.env.PATH, HOME: H, USER: process.env.USER, npm_config_cache: `/tmp/claude-${process.getuid!()}/npm-cache` },
+          sandbox: {
+            enabled: true,
+            failIfUnavailable: true,
+            allowUnsandboxedCommands: false,
+            autoAllowBashIfSandboxed: true,
+            network: { deniedDomains: ["github.com", "*.github.com", "api.github.com", "*.githubusercontent.com", "ghcr.io"] },
+            credentials: {
+              files: [`${H}/.ssh`, `${H}/.config/gh`, `${H}/.git-credentials`].map((p) => ({ path: p, mode: "deny" as const })),
+              envVars: ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN"].map((name) => ({ name, mode: "deny" as const })),
+            },
+          },
+          settings: {
+            disableAllHooks: true,
+            autoMemoryEnabled: false,
+            disableClaudeAiConnectors: true,
+            enabledPlugins: { "slack@anthropic-plugin-directory": false, "github@synced": false },
+          },
+          // Only the owner's allowlisted host: the keychain's GitHub token is readable inside the sandbox.
+          canUseTool: async (name, input) =>
+            name === "Skill" || (name === "SandboxNetworkAccess" && input.host === "registry.npmjs.org")
+              ? { behavior: "allow", updatedInput: input }
+              : { behavior: "deny", message: "Not allowed in a coding job." },
+          ...(brief.limits?.usd ? { maxBudgetUsd: brief.limits.usd } : {}),
+        },
+      });
+      for await (const m of q as AsyncIterable<any>) {
+        last = Date.now();
+        db.prepare("UPDATE jobs SET last_event_at = ? WHERE id = ?").run(last, j.id);
+        if (m.type === "system" && m.subtype === "init") {
+          update(j.id, { session_id: m.session_id });
+          log(j.id, `init model=${m.model} tools=${m.tools.join(",")} mcp_servers=${m.mcp_servers.map((s: any) => s.name).join(",")}`);
+        }
+        if (m.type === "rate_limit_event" && m.rate_limit_info.status === "rejected") limited = true;
+        if (m.type === "assistant") {
+          if (m.error === "rate_limit") limited = true;
+          for (const b of m.message.content)
+            if (b.type === "tool_use") {
+              const line = `${b.name} ${short(b.input.command ?? b.input.file_path ?? b.input.pattern ?? b.input.path ?? JSON.stringify(b.input), 100)}`;
+              update(j.id, { last_activity: line });
+              log(j.id, line);
+            }
+        }
+        if (m.type === "user" && Array.isArray(m.message.content))
+          for (const b of m.message.content)
+            if (b.type === "tool_result") log(j.id, `  -> ${short(typeof b.content === "string" ? b.content : (b.content ?? []).map((c: any) => c.text ?? "").join(""), 200)}`);
+        if (m.type === "result") {
+          result = m;
+          update(j.id, { usd: m.total_cost_usd });
+        }
+      }
+    } catch (err: any) {
+      thrown = String(err?.message ?? err);
+    } finally {
+      clearInterval(watch);
+    }
+
+    const ok = result?.subtype === "success" && !result.is_error;
+    const now = get(j.id)!;
+    const none = (why: string) => `No report from the job (${why}). Last activity: ${now.last_activity ?? "none"}. This run took ${age(Date.now() - started)}.`;
+    let state: string;
+    let error: string | null = null;
+    let report: string;
+    if (run.reason) {
+      state = run.reason;
+      report = none(run.reason === "stuck" ? `no message for ${age(stuckMs)}, so it was stopped` : run.reason === "limited" ? `its ${brief.limits!.minutes} minute limit passed` : "the owner stopped it");
+    } else if (result?.subtype === "error_max_budget_usd" || (limited && !ok)) {
+      state = "limited";
+      report = none(result?.subtype === "error_max_budget_usd" ? "its cost limit was reached" : "the rate limit was reached");
+    } else if (!ok) {
+      state = "failed";
+      error = result ? String(result.result || result.errors?.join("; ") || result.subtype) : thrown ?? "the session ended without a result";
+      report = none(error);
+    } else {
+      const body = String(result.result);
+      const at = body.search(/^## Status/m);
+      const status = body.slice(at).match(/^## Status\s+(\w+)/)?.[1]?.toLowerCase();
+      state = at < 0 ? "failed" : status === "success" ? "done" : status === "blocked" ? "needs_input" : "failed";
+      if (at < 0) error = "no report";
+      report = at < 0 ? none("it ended without the report headings") : body.slice(at).trim();
+    }
+    update(j.id, { state, error, report });
+  }
+
+  // Coding is set up, and the run holds a message from the owner (what lets a job start or continue).
+  function refuse(owner: number[], act: string) {
+    if (!loadCoding()) return fail(notSetUp);
+    if (!owner.length) return fail(`Can't ${act}: this run has no message from the owner. Propose it in your message; if the owner says yes, that message starts the next run and you can do it then.`);
+  }
+
+  return {
+    // Jobs left running by a server that died become interrupted, then each resumes its session.
+    recover() {
+      db.prepare("UPDATE jobs SET state = 'interrupted', updated_at = ? WHERE state = 'running'").run(Date.now());
+      for (const j of db.prepare("SELECT * FROM jobs WHERE state = 'interrupted'").all() as Job[]) {
+        log(j.id, `server restarted: interrupted${j.session_id ? `, resuming session ${j.session_id}` : ", no session to resume, starting again"}`);
+        launch(j, j.session_id ? restarted : prompt(j), j.session_id ?? undefined);
+      }
+      pump();
+    },
+
+    start(owner: number[], brief: Brief) {
+      const refused = refuse(owner, "start a job");
+      if (refused) return refused;
+      const { repos } = loadCoding()!;
+      const repo = real(brief.repo);
+      if (!repos.some((r) => real(r) === repo)) return fail(`${brief.repo} isn't one of the repos in coding.json: ${repos.join(", ")}. Tell the owner; don't use another repo.`);
+      const key = crypto.createHash("sha1").update(`${[...owner].sort((a, b) => a - b).join(",")}\n${repo}`).digest("hex");
+      const old = db.prepare("SELECT * FROM jobs WHERE start_key = ?").get(key) as Job | undefined;
+      if (old) return text(`Job ${old.id} was already started from this message (${old.state}); no new job.`);
+      const ref = brief.ref ?? "HEAD";
+      let base: string;
+      try {
+        if (ref.startsWith("-")) throw new Error("not a ref");
+        base = git(repo, "rev-parse", "--verify", `${ref}^{commit}`).trim();
+      } catch (e) {
+        return fail(`can't use ref ${ref} in ${repo}: ${gitError(e)}`);
+      }
+      const id = `j${crypto.randomBytes(3).toString("hex")}`;
+      const worktree = path.join(dataDir, "worktrees", id);
+      try {
+        git(repo, "worktree", "add", "-b", `reef/${id}`, worktree, base);
+      } catch (e) {
+        return fail(`can't make a worktree in ${repo}: ${gitError(e)}`);
+      }
+      const now = Date.now();
+      db.prepare("INSERT INTO jobs (id, start_key, brief, repo, state, worktree, branch, base, created_at, updated_at, last_event_at) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)").run(
+        id, key, JSON.stringify({ ...brief, repo }), repo, worktree, `reef/${id}`, base, now, now, now,
+      );
+      pump();
+      return text(`Job ${id} is ${get(id)!.state}${get(id)!.state === "queued" ? ` (${maxRunning} jobs are already running; it starts when one ends)` : ""}. It works in its own branch ${`reef/${id}`} and never pushes. Read its progress with jobs.`);
+    },
+
+    followUp(owner: number[], id: string, words: string) {
+      const refused = refuse(owner, "send this to the job");
+      if (refused) return refused;
+      const j = get(id);
+      if (!j) return fail(`no job ${id}`);
+      if (j.state === "running" || aborts.has(id)) return fail(`Job ${id} is running. Wait for it to end, or stop it first.`);
+      if (j.state === "queued") return fail(`Job ${id} hasn't started yet (queued).`);
+      if (!j.session_id) return fail(`Job ${id} has no session to continue.`);
+      if (running() >= maxRunning) return fail(`${maxRunning} jobs are already running; try again when one ends.`);
+      update(id, { run_no: j.run_no + 1 });
+      launch(j, `${words}\n\n${reportRule}`, j.session_id);
+      return text(`Job ${id} is running again (run ${j.run_no + 1}) with your message.`);
+    },
+
+    stop(id: string) {
+      const j = get(id);
+      if (!j) return fail(`no job ${id}`);
+      if (j.state !== "running" && j.state !== "queued") return text(`Job ${id} is ${j.state}; nothing to stop.`);
+      update(id, { state: "stopped" });
+      const run = aborts.get(id);
+      if (run) {
+        run.reason = "stopped";
+        run.ac.abort();
+      }
+      return text(`Job ${id} is stopped.`);
+    },
+
+    list() {
+      const rows = db.prepare("SELECT * FROM jobs ORDER BY created_at, rowid").all() as Job[];
+      return text(rows.length ? rows.map((j) => `- ${j.id} ${j.state}: ${short(JSON.parse(j.brief).goal, 80)} (${age(Date.now() - j.created_at)} ago)`).join("\n") : "no jobs");
+    },
+
+    show(id: string, part?: "diff" | "log", cursor?: string) {
+      const j = get(id);
+      if (!j) return fail(`no job ${id}`);
+      if (part === "log") return fs.existsSync(logFile(id)) ? paged(fs.readFileSync(logFile(id), "utf8"), cursor) : text("the job has no log yet");
+      if (part === "diff")
+        try {
+          const uncommitted = git(j.worktree, "status", "--short").trim();
+          return paged([git(j.worktree, "diff", `${j.base}...${j.branch}`), uncommitted && `Uncommitted:\n${uncommitted}`].filter(Boolean).join("\n") || "no changes yet", cursor);
+        } catch (e) {
+          return fail(`can't read the diff: ${gitError(e)}`);
+        }
+      const ago = (ms: number) => `${age(Date.now() - ms)} ago`;
+      return text(
+        [
+          `${j.id}: ${j.state} (run ${j.run_no})`,
+          `goal: ${JSON.parse(j.brief).goal}`,
+          `branch ${j.branch} in ${j.repo}, from ${j.base.slice(0, 12)}`,
+          `created ${ago(j.created_at)}; last event ${ago(j.last_event_at)}; updated ${ago(j.updated_at)}; cost $${j.usd.toFixed(4)}`,
+          `last activity: ${j.last_activity ?? "none yet"}`,
+          j.error ? `error: ${j.error}` : "",
+          j.report ? `report:\n${j.report}` : "report: none yet",
+          "Report to the owner only what this shows; don't claim more than the report and state say.",
+        ].filter(Boolean).join("\n"),
+      );
+    },
+  };
+}
+export type Jobs = ReturnType<typeof openJobs>;
+
+// The bot's coding tools. Built for every chat and timer run so the tool list never changes; ownerEvents are
+// the ids of the owner's messages in this run (none in a timer run), which is what lets a job start.
+export function jobsServer(jobs: Jobs, ownerEvents: number[]) {
+  return createSdkMcpServer({
+    name: "jobs",
+    alwaysLoad: true,
+    tools: [
+      tool(
+        "start",
+        "Hand a coding task to a coding agent that works in its own git branch and never pushes. You write the brief and never code yourself. It works only in a run that holds a message from the owner; in any other run, propose the job in your message and the owner's yes starts it next run. Returns the job id at once; the job runs on in the background, for minutes or longer. Never put secrets in the brief.",
+        briefShape,
+        async (brief) => jobs.start(ownerEvents, brief),
+      ),
+      tool(
+        "jobs",
+        "With no id: one line per coding job. With an id: its state, times, cost, last activity and report. `part: \"diff\"` is what it changed, `part: \"log\"` its tool calls; both come in pages.",
+        { id: z.string().optional(), part: z.enum(["diff", "log"]).optional(), cursor: cursorParam },
+        async ({ id, part, cursor }) => (id ? jobs.show(id, part, cursor) : jobs.list()),
+      ),
+      tool(
+        "follow_up",
+        "Send the owner's words to a coding job that isn't running (e.g. the answer to the question it ended on): its session continues with them. Same rule as start: only in a run with a message from the owner.",
+        { id: z.string(), text: z.string() },
+        async ({ id, text: words }) => jobs.followUp(ownerEvents, id, words),
+      ),
+      tool("stop", "Stop a running or queued coding job when the owner asks. It does not wake you.", { id: z.string() }, async ({ id }) => jobs.stop(id)),
+    ],
+  });
+}

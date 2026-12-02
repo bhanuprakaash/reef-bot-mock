@@ -2,7 +2,7 @@
 // Starts src/server.ts as a child on temp data and bot folders, and drives it over HTTP and SSE with
 // real model calls. The bot's real memory is never touched (checked by hash).
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -13,6 +13,7 @@ import { seed } from "./scenarios.ts";
 import { loadBot, localDate, localTime, nextSlot, stamp, zoned } from "../src/bot.ts";
 import { loadGmail, loadSlack, paginateText, readMemory, readSkill, rollDone, saveTidyHashes, scheduleFollowup, tidyChanged } from "../src/tools.ts";
 import * as cards from "../src/approvals.ts";
+import { openJobs } from "../src/jobs.ts";
 import { scenarios } from "./scenarios.ts";
 import { tidyHeldout } from "./tidy-heldout.ts";
 
@@ -65,7 +66,7 @@ type Folders = ReturnType<typeof folders>;
 async function start(f: Folders, extra: Record<string, string> = {}) {
   const port = await freePort();
   const env = { ...process.env };
-  for (const k of ["SLACK", "FRESH", "MEMORY", "DATA", "BOT_DIR", "SHARED_MEMORY_DIR", "BOT_MEMORY_DIR", "PORT", "TIMER_POLL_MS", "TIMER_GRACE_MIN", "BOT_TZ", "SESSION", "SLACK_FIXTURE", "GMAIL_FIXTURE"]) delete env[k];
+  for (const k of ["SLACK", "FRESH", "MEMORY", "DATA", "BOT_DIR", "SHARED_MEMORY_DIR", "BOT_MEMORY_DIR", "PORT", "TIMER_POLL_MS", "TIMER_GRACE_MIN", "BOT_TZ", "SESSION", "SLACK_FIXTURE", "GMAIL_FIXTURE", "CODING", "STUCK_MIN"]) delete env[k];
   const child = spawn("node", [path.join(root, "src", "server.ts")], {
     detached: true,
     env: { ...env, PORT: String(port), DATA: f.data, BOT_DIR: f.bot, SHARED_MEMORY_DIR: f.shared, BOT_MEMORY_DIR: f.memory, ...extra },
@@ -271,6 +272,40 @@ async function tidyNow(f: Folders, s: { next: (t: string, n?: number) => Promise
 const day = (n: number) => localDate(Date.now() - n * 86_400_000, tz);
 const modelCalls = (row: any) => row.log.filter((m: any) => m.type === "assistant").length;
 const memoryOf = (f: Folders) => ({ shared: f.shared, bot: f.memory });
+
+// Coding jobs. A scratch repo with a local bare remote (never a real repo, never GitHub), holding a package with a
+// passing node --test test, and a coding.json that lists it and names haiku to keep the cost down.
+function codingRepo() {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "reef-coding-")));
+  temps.push(dir);
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=test", "-c", "user.email=test@example.com", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const bare = path.join(dir, "remote.git");
+  const repo = path.join(dir, "repo");
+  execFileSync("git", ["init", "--bare", "-b", "main", bare], { stdio: "ignore" });
+  execFileSync("git", ["clone", bare, repo], { stdio: "ignore" });
+  fs.mkdirSync(path.join(repo, "test"));
+  fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "scratch", version: "1.0.0", scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(repo, "add.js"), "exports.add = (a, b) => a + b;\n");
+  fs.writeFileSync(path.join(repo, "test", "add.test.js"), "const t = require('node:test');\nconst assert = require('node:assert');\nt('add', () => assert.equal(require('../add.js').add(1, 2), 3));\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-m", "init");
+  git(repo, "push", "-u", "origin", "HEAD");
+  const file = path.join(dir, "coding.json");
+  fs.writeFileSync(file, JSON.stringify({ repos: [repo], model: "haiku", verifierModel: "opus" }));
+  return { repo, file, git: (...args: string[]) => git(repo, ...args) };
+}
+const CODE_ASK = "add a sub(a, b) function to add.js with a test in test/add.test.js, run npm test and commit";
+function jobRows(data: string, sql: string): any[] {
+  const db = new DatabaseSync(path.join(data, "jobs.db"), { readOnly: true });
+  try {
+    return db.prepare(sql).all() as any[];
+  } finally {
+    db.close();
+  }
+}
+const jobLog = (data: string, id: string) => fs.readFileSync(path.join(data, "jobs", `${id}.log`), "utf8");
+const jobEnded = (data: string, id: string) => jobRows(data, `SELECT id FROM jobs WHERE id = '${id}' AND state NOT IN ('queued', 'running')`).length === 1;
+const startedJob = (log: any[]) => toolResults(log).filter((r) => /Job j[0-9a-f]{6}/.test(r));
 
 const tests: [string, () => Promise<void>][] = [
   [
@@ -1545,6 +1580,123 @@ const tests: [string, () => Promise<void>][] = [
       s.kill();
     },
   ],
+  [
+    "jobs: a chat run starts a job and gets its id at once and the job gets none of the bot's tools; a routine run can't start one",
+    async () => {
+      const c = codingRepo();
+      const f = folders([{ name: "ship-it", schedule: "daily 08:30", prompt: `Start a coding job with the start tool in ${c.repo} to ${CODE_ASK}.` }]);
+      const s = await start(f, { TIMER_POLL_MS: "500", CODING: c.file });
+      dueNow(f);
+      await until(() => rows(f, "SELECT id FROM events WHERE status IN ('done', 'failed')").length === 1);
+      const routine = runs(f)[0].log;
+      assert.ok(routine.find((m: any) => m.type === "system" && m.subtype === "init").tools.includes("mcp__jobs__start"), "the same tools in a routine run");
+      for (const r of toolResults(routine).filter((r) => /Job j[0-9a-f]{6}/.test(r))) assert.fail(`a routine started a job: ${r}`);
+      assert.equal(jobRows(f.data, "SELECT id FROM jobs").length, 0, "no job from a routine");
+      const said = s.msgs.filter((m) => m.type === "commit").length;
+      await s.post("/chat", { id: "j1", text: `Please start a coding job in ${c.repo}: ${CODE_ASK}. Done when npm test passes; check with npm test.` });
+      await s.next("commit", said + 1);
+      const [job] = jobRows(f.data, "SELECT * FROM jobs");
+      assert.match(startedJob(runs(f)[1].log).join(""), new RegExp(`Job ${job.id} is`), "the run got the id");
+      console.log(`  at the reply: ${job.state}, worktree ${job.worktree}`);
+      assert.equal(job.state, "running", "the job ran on after the reply");
+      await until(() => jobEnded(f.data, job.id), 300_000);
+      const init = jobLog(f.data, job.id).split("\n").find((l) => / init /.test(l))!;
+      console.log(`  ${init.slice(0, 400)}`);
+      assert.match(init, /model=claude-haiku/, "coding.json's model");
+      assert.doesNotMatch(init, /mcp__(slack|gmail|memory|progress|skills|timers|jobs|owner)__/, "none of the bot's tools");
+      assert.doesNotMatch(init.split("mcp_servers=")[1], /\b(slack|gmail|memory|progress|skills|timers|jobs|owner)\b/, "none of the bot's servers");
+      const [ended] = jobRows(f.data, "SELECT * FROM jobs");
+      assert.equal(ended.state, "done", ended.report);
+      assert.match(ended.report, /^## Status\s+success/);
+      assert.match(c.git("log", "--oneline", `${ended.base}..${ended.branch}`), /\w/, "a commit on the job's branch");
+      assert.equal(c.git("rev-parse", "main"), c.git("rev-parse", "origin/main"), "main untouched, nothing pushed");
+      s.kill();
+    },
+  ],
+  [
+    "jobs: a retried run returns the same job, a 4th job queues, stop gives stopped; follow_up and start need the owner's message; a repo not in coding.json is refused",
+    async () => {
+      const c = codingRepo();
+      const other = codingRepo();
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-worker-"));
+      temps.push(dir);
+      const data = path.join(dir, "data");
+      fs.mkdirSync(data);
+      process.env.CODING = c.file;
+      const jobs = openJobs(data);
+      const id = (r: any) => r.content[0].text.match(/j[0-9a-f]{6}/)![0] as string;
+      const state = (i: string) => jobRows(data, `SELECT state FROM jobs WHERE id = '${i}'`)[0].state;
+      const ask = { goal: CODE_ASK, repo: c.repo };
+      try {
+        const noOwner = jobs.start([], ask);
+        assert.ok(noOwner.isError);
+        assert.match(noOwner.content[0].text, /no message from the owner.*the owner says yes/);
+        assert.ok(jobs.followUp([], "j000000", "go on").isError);
+        assert.match(jobs.followUp([], "j000000", "go on").content[0].text, /no message from the owner/);
+        const refused = jobs.start([1], { ...ask, repo: other.repo });
+        assert.match(refused.content[0].text, /isn't one of the repos in coding.json/);
+        process.env.CODING = path.join(dir, "missing.json");
+        assert.match(jobs.start([1], ask).content[0].text, /Coding isn't set up/);
+        process.env.CODING = c.file;
+        assert.equal(jobRows(data, "SELECT id FROM jobs").length, 0);
+
+        const first = id(jobs.start([2, 1], ask));
+        assert.equal(id(jobs.start([1, 2], ask)), first, "a retried run (the same owner events) returns the same job");
+        assert.equal(jobRows(data, "SELECT id FROM jobs").length, 1);
+        const second = id(jobs.start([3], ask));
+        const third = id(jobs.start([4], ask));
+        const fourth = id(jobs.start([5], ask));
+        assert.deepEqual([first, second, third, fourth].map(state), ["running", "running", "running", "queued"]);
+        assert.match(jobs.followUp([6], first, "go on").content[0].text, /is running/);
+        assert.ok(fs.existsSync(path.join(data, "worktrees", first, "package.json")), "its own worktree");
+        assert.match(c.git("branch", "--list", `reef/${first}`), /reef/);
+
+        assert.match(jobs.stop(first).content[0].text, /is stopped/);
+        assert.equal(state(first), "stopped");
+        await until(() => state(fourth) === "running", 30_000);
+        for (const i of [second, third, fourth]) jobs.stop(i);
+        assert.deepEqual([second, third, fourth].map(state), ["stopped", "stopped", "stopped"]);
+        await sleep(3000);
+        assert.deepEqual(jobRows(data, "SELECT state FROM jobs").map((r) => r.state), ["stopped", "stopped", "stopped", "stopped"], "nothing overwrites stopped");
+      } finally {
+        for (const r of jobRows(data, "SELECT id FROM jobs")) jobs.stop(r.id);
+        delete process.env.CODING;
+        await sleep(3000);
+      }
+    },
+  ],
+  [
+    "jobs: a server restart mid-job gives interrupted and the job resumes its session; a follow-up resumes it too",
+    async () => {
+      const c = codingRepo();
+      const f = folders();
+      let s = await start(f, { CODING: c.file });
+      await s.post("/chat", { id: "r1", text: `Please start a coding job in ${c.repo}: add sub(a, b), mul(a, b) and div(a, b) to add.js, each with a test in test/add.test.js, committing after each one. Check with npm test.` });
+      await until(() => jobRows(f.data, "SELECT id FROM jobs WHERE session_id IS NOT NULL AND last_activity IS NOT NULL AND state = 'running'").length === 1, 120_000);
+      s.kill();
+      const [before] = jobRows(f.data, "SELECT * FROM jobs");
+      assert.equal(before.state, "running", "left running by the dead server");
+      s = await start(f, { CODING: c.file });
+      const [after] = jobRows(f.data, "SELECT * FROM jobs");
+      assert.equal(after.state, "running", "resumed");
+      assert.equal(after.session_id, before.session_id, "same session");
+      assert.equal(after.run_no, 1);
+      assert.match(jobLog(f.data, before.id), new RegExp(`server restarted: interrupted, resuming session ${before.session_id}`));
+      await until(() => jobEnded(f.data, before.id), 300_000);
+      const [done] = jobRows(f.data, "SELECT * FROM jobs");
+      assert.equal(done.state, "done", done.report);
+      assert.equal(done.session_id, before.session_id);
+      assert.ok(done.usd >= before.usd);
+      await s.post("/chat", { id: "r2", text: `Job ${done.id} is finished. Send it a follow-up: also add a neg(a) function to add.js with a test, commit, and check with npm test.` });
+      await until(() => jobRows(f.data, "SELECT id FROM jobs WHERE run_no = 2").length === 1, 120_000);
+      await until(() => jobEnded(f.data, done.id), 300_000);
+      const [again] = jobRows(f.data, "SELECT * FROM jobs");
+      assert.equal(again.session_id, done.session_id, "the follow-up continues the session");
+      assert.equal(again.state, "done", again.report);
+      assert.match(c.git("diff", `${again.base}...${again.branch}`), /neg/);
+      s.kill();
+    },
+  ],
 ];
 
 // The tidy held-out set (test/tidy-heldout.ts, written by a separate session that never saw the tidy's
@@ -1585,6 +1737,12 @@ try {
     try {
       process.kill(-s.pid!, "SIGKILL");
     } catch {}
+  }
+  // A job's session is kept under ~/.claude/projects, named for its worktree's real path.
+  const sessions = path.join(os.homedir(), ".claude", "projects");
+  for (const d of temps.filter((d) => fs.existsSync(d))) {
+    const prefix = fs.realpathSync(d).replace(/[^a-zA-Z0-9]/g, "-");
+    for (const n of fs.readdirSync(sessions).filter((n) => n.startsWith(prefix))) fs.rmSync(path.join(sessions, n), { recursive: true, force: true });
   }
   for (const d of temps) fs.rmSync(d, { recursive: true, force: true });
 }

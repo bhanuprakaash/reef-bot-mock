@@ -5,6 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { interval, loadBot, localDate, nextSlot, runTurn, stamp, type Emit } from "./bot.ts";
 import * as cards from "./approvals.ts";
+import { jobsServer, openJobs } from "./jobs.ts";
 import { ensureMemory, loadGmail, loadSlack, meDuplicates, notifyServer, postMessage, saveTidyHashes, skillFile, skillLead, skillNames, skillsBlock, tidyChanged, tidyCode, timersBlock, timersServer, unknownSkill, type Staged } from "./tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
@@ -83,6 +84,8 @@ db.prepare(
      error = IIF(attempts >= 3, 'gave up after 3 attempts', error), updated_at = ? WHERE status = 'running'`,
 ).run(Date.now());
 cards.recover(store);
+const jobs = openJobs(dataDir);
+jobs.recover();
 
 const realSlack = process.env.SLACK === "real";
 const slack = realSlack ? null : loadSlack(process.env.SLACK_FIXTURE ?? path.join(root, "fixtures", "slack.json")); // SLACK_FIXTURE: tests change Slack
@@ -124,6 +127,10 @@ const sentences: Record<string, (i: any) => string> = {
   resolve_item: () => "Closing an item…",
   list_emails: () => "Checking your email…",
   read_email: () => "Reading an email…",
+  start: () => "Starting a coding job…",
+  jobs: () => "Checking your coding jobs…",
+  follow_up: () => "Sending a coding job your answer…",
+  stop: () => "Stopping a coding job…",
 };
 const sentence = (name: string, input: unknown) => sentences[name.split(".").pop()!.replace(/^slack_/, "")]?.(input) ?? "Working…";
 
@@ -212,7 +219,7 @@ async function run(runId: string, rows: Row[]) {
       emit,
       signal: abort.signal,
       cacheTtl: timer ? "5m" : "1h",
-      extraMcpServers: { timers: timersServer(db, botDir, bot.timezone, emit), ...(timer ? { owner: notifyServer(bot.owner, staged, open.map((r) => r.stable_id)) } : {}) },
+      extraMcpServers: { timers: timersServer(db, botDir, bot.timezone, emit), jobs: jobsServer(jobs, timer ? [] : rows.map((r) => r.id)), ...(timer ? { owner: notifyServer(bot.owner, staged, open.map((r) => r.stable_id)) } : {}) },
       approve: (id, tool, input) => {
         cards.create(store, id, input);
         emit({ type: "approval", id, tool, input });

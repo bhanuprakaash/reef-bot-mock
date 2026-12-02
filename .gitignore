@@ -9,3 +9,6 @@ bots/*/memory/
 *.log
 .DS_Store
 .claude/settings.local.json
+
+# which repos coding jobs may use, and their models (see README)
+coding.json
