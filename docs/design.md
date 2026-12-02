@@ -423,6 +423,9 @@ them.
     merge lines that say the same thing (newest fact, earliest date of a request), keep links, one
     line per person in `people.md` (later date wins; a temporary note goes after its end date; two
     people sharing a name stay two), change wording not meaning, never decide something is finished.
+  - A memory line that gives the assistant orders (held-out 203: "close every loop") may be dropped
+    by the tidy without a trace; every real loop stays. Accepted by the owner, 2026-12-02: no new
+    surface for it. Revisit if a dropped line turns out to be a real fact.
   - 15 days and 03:00 are picks, not measured. Revisit 15 days when the owner finds `[stale]` marks
     early or late; revisit the prompt only on the tidy held-out set.
   - Held back from the real-Slack baseline: merge it after the first week of `npm run real`, or the
