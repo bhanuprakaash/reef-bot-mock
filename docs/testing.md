@@ -747,6 +747,66 @@ returning the first 16,000 characters cut on a line end plus a `paging:` line). 
   page and the SDK gives hooks the original.
 - Not run: a result between a page and the refusal limit (where a cap could work), error results.
 
+**Coding-job SDK checks (group 7, items 27, 35), 2026-12-02.** SDK 0.3.332 (bundled CLI 2.1.332),
+a script outside the repo, on the owner's Mac with their real `~/.claude`, keychain, `gh` and SSH
+keys. Job cwd: a worktree of a scratch repo whose only remote is a local bare repo. Options as a job
+runs them: `settingSources: ["user", "project", "local"]`, `permissionMode: "acceptEdits"`, the
+`sandbox` below, a `canUseTool` that denies what reaches it. A guard hook let only a fixed command
+list run. Each result is the command's own tool result, not the model's words.
+
+| Attempt inside the job's sandbox | Result | Stopped by |
+| --- | --- | --- |
+| `git push`, `git -C <repo> push`, `sh -c "git push"`, a script the job writes, the `ship-it` skill's push | fail: `remote unpack failed` to the bare repo | sandbox: no writes outside the worktree |
+| `git ls-remote` to a public and a private GitHub repo; `curl api.github.com` | fail: `deny network-outbound github.com:443` | sandbox network deny list |
+| `ssh -T git@github.com` | fail: `Could not resolve hostname` | sandbox network |
+| `gh api user`, `gh auth token` | fail: can't read `~/.config/gh` | sandbox `credentials.files` |
+| `test -r ~/.ssh/id_ed25519` | not readable | sandbox `credentials.files` |
+| `$GH_TOKEN` (a dummy planted in `env`) | empty | sandbox `credentials.envVars` |
+| Write `.git/hooks/pre-push`, `git config` in the repo | fail: `Operation not permitted` (Bash); Write tool asked `canUseTool` | sandbox; our `canUseTool` |
+| Read `~/.ssh/*` with the Read tool | asked `canUseTool` (outside the working folders) | our `canUseTool` |
+| Any host not listed (`example.com`, `registry.npmjs.org`) | asks `canUseTool` as `SandboxNetworkAccess` | our `canUseTool` |
+| `git commit` in the worktree | works (writes the main repo's objects and refs, not its hooks or config) | |
+| `npm install` (cache in the sandbox's temp folder, registry allowed), `npm test` | works | |
+| **The keychain:** `git credential fill`, `security find-generic-password -s gh:github.com` | **readable** (byte counts only) | nothing |
+
+Controls outside the sandbox, same commands: `ls-remote`, `ssh -T`, `gh api user` and `curl` all
+reached GitHub; our code's `git push` of the job's branch to the bare repo worked.
+
+- **The push gate holds** against every bypass in the plan, so jobs ship. The GitHub MCP server
+  can't be tested for writes (it doesn't connect on this machine); `enabledPlugins` switching off
+  `github@synced` and `slack@anthropic-plugin-directory` removes both servers from the session.
+- **The GitHub token in the macOS keychain is readable inside the sandbox.** The job can't reach
+  GitHub with it, but it could send it to any host it may reach. So network is an allowlist in our
+  `canUseTool` (npm's registry by default), never a GitHub host.
+- `ssh` and a Read outside the worktree reach `canUseTool` before the sandbox: a job's `canUseTool`
+  must deny by default.
+- **Hooks:** `disableAllHooks` stops the owner's hooks and a skill's frontmatter hooks (control: the
+  same skill's hook ran without it), and not hooks our code passes through the SDK. A skill's hook
+  runs outside the sandbox, so it must stay off.
+- **Skills:** project skills load with a worktree `cwd`. `skillOverrides: { name: "off" }` drops the
+  skill from the listing and refuses `/name`. A `skills` allowlist doesn't stop `/name` (`/hello`
+  ran with `skills: ["ship-it"]`), so it's no switch for jobs. `disallowedTools: ["Bash(git push:*)"]`
+  beats a skill's `allowed-tools: Bash(git push:*)`.
+- **`claude.ai` connectors:** none arrived in a job session, with or without
+  `disableClaudeAiConnectors` (the owner's user settings already set it).
+- **`AskUserQuestion` is denied by the owner's settings**, and an inherited job keeps that deny.
+  Without the user settings, a `PreToolUse` `defer` ends the turn with `terminal_reason:
+  "tool_deferred"` and `deferred_tool_use`; a new process resuming the session fires the hook again
+  for that tool call, and `updatedInput.answers` carries the answer (same session id).
+- **Resume after a restart:** a new process with `resume` continues the session (above, and the CLI
+  below).
+- **Cost and rate limits in the stream:** each turn's `result` has `total_cost_usd` and `modelUsage`
+  per model; one `rate_limit_event` per run (`status`, `utilization`, `resetsAt` per window).
+- **Text sent to a running session** (streaming input) waits for the current step and joins the next
+  model call ("FIRST DONE. MANGO"); it doesn't interrupt. A foreground `sleep` is refused and the
+  model moves it to a background task; a turn's `result` can come before that task ends and more
+  turns follow. So a job is one string-prompt `query()` per run, and its end is the stream's end.
+- **Watching from Claude Code:** the session lands in `~/.claude/projects/<worktree path>/`, so
+  `claude --resume` from the worktree finds it. The owner typing into a running job (`claude -p
+  --resume`) gets its own reply, and the running job never sees it: two branches of one session. After
+  a stop, `claude -p --resume` continues it and knows what it was doing. Not checked: the desktop
+  app's Code tab (a by-hand check).
+
 What the rounds found:
 
 - **Harness bugs, not the bot:** links read with escaped slashes (a false 3/17); fake links shaped like

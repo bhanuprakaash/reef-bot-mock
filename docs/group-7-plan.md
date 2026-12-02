@@ -73,8 +73,29 @@ ticket 1 runs them. Product comparisons: [research.md](research.md), "Coding han
 - **Watching a job from Claude Code.** The owner can look at a job's session in `claude --resume` or
   the desktop app at any time, and takes it over only after `stop` (two writers on one session, and
   our code would miss what was typed). Ticket 1 checks that this works.
-- **`tell_bot`: decided after ticket 1.** Likely kept only for `blocked`, with progress, questions
-  and the result taken from the SDK stream.
+- **No `tell_bot`** (ticket 1). The owner's settings deny `AskUserQuestion`, and an inherited job
+  keeps that deny, so a job can't ask mid-run. A job that needs the owner ends its run with the
+  report (Status `blocked`, the question under Notes); our code marks it `needs_input`; the answer
+  goes back with `follow_up`, which resumes the session. Progress is the last tool call from the
+  stream, cost is `total_cost_usd`, a `rate_limit_event` with `status: "rejected"` (or an
+  `is_error` result with a rate-limit error) gives `limited`.
+- **Job options** (ticket 1, testing.md "Coding-job SDK checks"): one string-prompt `query()` per
+  run (start or follow-up), `cwd` the job's worktree, `model` from `coding.json`,
+  `settingSources: ["user", "project", "local"]`, `permissionMode: "acceptEdits"`, `env` = `PATH`,
+  `HOME`, `USER` and `npm_config_cache` in the sandbox's temp folder.
+  - `sandbox`: `enabled`, `failIfUnavailable`, `allowUnsandboxedCommands: false`,
+    `autoAllowBashIfSandboxed`, `network.deniedDomains` GitHub's hosts, `credentials` deny for
+    `~/.ssh`, `~/.config/gh`, `~/.git-credentials` and the GitHub token variables.
+  - `canUseTool`: allow `Skill`; allow `SandboxNetworkAccess` only to an allowlisted host
+    (`registry.npmjs.org`), never GitHub; deny everything else (Bash outside the sandbox, edits or
+    reads outside the worktree). Why an allowlist: the keychain's GitHub token is readable inside the
+    sandbox.
+  - Default toggles (`settings`): `disableAllHooks: true` (a skill's hooks run outside the sandbox;
+    our own SDK hooks still run), `autoMemoryEnabled: false`, `disableClaudeAiConnectors: true`,
+    `enabledPlugins` off for `slack@anthropic-plugin-directory` (the bot's Slack) and
+    `github@synced` (GitHub writes). Skills are switched off with `skillOverrides: "off"`, never
+    the `skills` allowlist (`/name` gets past it).
+  - Limits: `maxBudgetUsd` for cost, the `stuck` timer for minutes.
 
 ## Tickets (in order; 2–5 all touch `src/server.ts` and `src/tools.ts`, so they serialize)
 
@@ -126,5 +147,3 @@ ticket 1 runs them. Product comparisons: [research.md](research.md), "Coding han
 
 - Draft or ready PR: Cursor and pstack open ready, Cursor's orchestrate opens draft.
 - N minutes for `stuck`: a starting number from ticket 2's runs.
-- How `limits` (minutes, cost) are enforced: the `stuck` timer and the SDK's `maxBudgetUsd` are the
-  candidates; ticket 1 sees the cost events.
