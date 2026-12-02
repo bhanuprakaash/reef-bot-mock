@@ -224,6 +224,24 @@ const toolResults = (log: any[]) =>
 
 const tests: [string, () => Promise<void>][] = [
   [
+    "remember: a temporary fact is saved with its end date",
+    async () => {
+      const f = folders();
+      const s = await start(f);
+      await s.post("/chat", { id: "t", text: "Omar Haddad is covering billing while Lena is on holiday for the next two weeks. Keep that in mind." });
+      await s.next("commit");
+      const saved = [f.memory, f.shared].flatMap((d) => fs.readdirSync(d).filter((n) => n.endsWith(".md")).map((n) => fs.readFileSync(path.join(d, n), "utf8"))).join("\n");
+      const line = saved.split("\n").find((l) => /Omar/.test(l));
+      assert.ok(line, `saved: ${saved}`);
+      const end = localDate(Date.now() + 14 * 86_400_000, tz);
+      const [, m, d] = end.split("-").map(Number);
+      const month = new Date(Date.UTC(2026, m - 1, 1)).toLocaleString("en-US", { month: "short", timeZone: "UTC" });
+      assert.match(line, new RegExp(`until.*(${end}|${month}\\w* ${d}\\b|${d} ${month})`, "i"), line);
+      console.log(`  ${line}`);
+      s.kill();
+    },
+  ],
+  [
     "done rollover: a three-month done.md keeps the last 30 days; older lines move to done/YYYY-MM.md by their date; done/2026-10.md reads, ../ doesn't",
     async () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-roll-"));

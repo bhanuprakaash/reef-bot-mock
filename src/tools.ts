@@ -228,7 +228,7 @@ export function memoryServer(dirs: Dirs, mode: string, emit: Emit, touched: Set<
   const tools = [
     tool(
       "remember",
-      "Save one fact for later as a dated line in a memory file (created if missing).",
+      "Save one fact for later as a dated line in a memory file (created if missing). A fact that holds only for a while says until when, as a date: 'Omar Haddad covers billing until 2026-12-14'.",
       { file: fileName, line: z.string() },
       async ({ file, line }) => {
         const p = memoryPath(dirs, file);
