@@ -632,6 +632,10 @@ in full and that the claim was "weaker than I made it sound".
   tidy and held-out tidy tests included); tuning 1–27, 1 run, 26/27, failing 4 (as before); held-out
   101–118, 3 runs, 49/54: 106 0/3 (vault, as before) and 101 1/3 (length; today 1/3, 3/3 and 1/3 in
   three rounds, no memory calls: noise). Real memory untouched in every run.
+- **Contradicting `me.md` lines** (a tuning test: meetings "before noon", later "after 2pm"): before,
+  0 of 1 made a card; the run said "I'm proposing a change there" and called no tool. After the memory
+  tools' descriptions said a `me.md` change is proposed by calling them, 3 of 3 made one card removing
+  the older line, `me.md` unwritten.
 - **Tidy held-out set** (`test/tidy-heldout.ts`, written by a separate session that saw neither the
   tidy prompt, the tidy code nor the tests above; run through the server, 3 runs each):
 

@@ -418,7 +418,8 @@ them.
     second bot skips it; shared files are claimed under the lock when a tidy starts, so two bots
     tidying at once don't both take `people.md` (a failed tidy leaves them claimed until they change). The run gets a fresh session, the 5-minute cache, and memory tools only (no
     Slack, Gmail, `notify_owner`, ledger, timers or progress). No `outbox` row, no failed-source line;
-    its only surface is a `me.md` card. Its message is built by code (`tidyPrompt` in `server.ts`):
+    its only surface is a `me.md` card: for two lines that contradict, it proposes removing the
+    older one (3 of 3 once the tools' descriptions said how to propose). Its message is built by code (`tidyPrompt` in `server.ts`):
     merge lines that say the same thing (newest fact, earliest date of a request), keep links, one
     line per person in `people.md` (later date wins; a temporary note goes after its end date; two
     people sharing a name stay two), change wording not meaning, never decide something is finished.
