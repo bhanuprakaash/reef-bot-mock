@@ -3,9 +3,9 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { interval, loadBot, nextSlot, runTurn, stamp, type Emit } from "./bot.ts";
+import { interval, loadBot, localDate, nextSlot, runTurn, stamp, type Emit } from "./bot.ts";
 import * as cards from "./approvals.ts";
-import { ensureMemory, loadSlack, notifyServer, postMessage, timersBlock, timersServer } from "./tools.ts";
+import { ensureMemory, loadGmail, loadSlack, notifyServer, postMessage, timersBlock, timersServer, type Staged } from "./tools.ts";
 
 const root = path.join(import.meta.dirname, "..");
 const dataDir = process.env.DATA ?? path.join(root, "data");
@@ -73,6 +73,15 @@ cards.recover(store);
 
 const realSlack = process.env.SLACK === "real";
 const slack = realSlack ? null : loadSlack(process.env.SLACK_FIXTURE ?? path.join(root, "fixtures", "slack.json")); // SLACK_FIXTURE: tests change Slack
+const gmail = realSlack ? undefined : loadGmail(process.env.GMAIL_FIXTURE ?? path.join(root, "fixtures", "gmail.json"));
+// Bookmarks: per source, the time a routine reads from. Set by the worker in the run's commit, never by the bot.
+db.exec("CREATE TABLE IF NOT EXISTS bookmarks (source TEXT PRIMARY KEY, since INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+const sources = gmail ? ["slack", "gmail"] : ["slack"];
+// The ledger: what timer runs reported, per item, and whether it's still open. Written only in a run's commit.
+db.exec(`CREATE TABLE IF NOT EXISTS ledger (
+  source TEXT NOT NULL, stable_id TEXT NOT NULL, summary TEXT NOT NULL, status TEXT NOT NULL,
+  first_reported INTEGER NOT NULL, last_reported INTEGER NOT NULL, PRIMARY KEY (source, stable_id)
+)`);
 let session: { id: string; usd: number } | undefined; // the SDK session and its cost so far
 let current: { runId: string; abort: AbortController } | undefined;
 
@@ -98,6 +107,9 @@ const sentences: Record<string, (i: any) => string> = {
   list_timers: () => "Checking your routines and follow-ups…",
   cancel_followup: () => "Cancelling a follow-up…",
   notify_owner: () => "Writing to you…",
+  resolve_item: () => "Closing an item…",
+  list_emails: () => "Checking your email…",
+  read_email: () => "Reading an email…",
 };
 const sentence = (name: string, input: unknown) => sentences[name.split(".").pop()!.replace(/^slack_/, "")]?.(input) ?? "Working…";
 
@@ -145,7 +157,7 @@ async function run(runId: string, rows: Row[]) {
   broadcast({ type: "run_start", run_id: runId, events: rows.map((r) => r.id), ...(label ? { label } : {}) });
   const started = Date.now();
   let reply = "";
-  const notes: string[] = []; // a timer run's notify_owner messages: its only output
+  const staged: Staged = { notes: [], items: [], resolved: [] };
   let committed: { ids: string[]; text: string; meta: Record<string, unknown> } | undefined;
   const emit: Emit = (e) => {
     if (e.type === "text") {
@@ -168,21 +180,23 @@ async function run(runId: string, rows: Row[]) {
         const { label } = JSON.parse(r.meta);
         return label ? { say: label, reply: r.reply, timer: true } : { say: r.prompt, reply: r.reply };
       });
+    const open = timer ? openItems() : [];
     const { sessionId, log, result } = await runTurn({
       bot,
       botDir,
       memoryDir,
       memoryMode,
       slack,
+      gmail: timer ? gmail : undefined,
       sessionId: prev?.id,
       history,
       prompt,
       pending: cards.pendingBlock(store),
-      extraKnown: timersBlock(db, bot.timezone),
+      extraKnown: timersBlock(db, bot.timezone) + (timer?.kind === "routine" ? bookmarksBlock(started) : "") + (timer ? ledgerBlock(open) : ""),
       emit,
       signal: abort.signal,
       cacheTtl: timer ? "5m" : "1h",
-      extraMcpServers: { timers: timersServer(db, bot.timezone, emit), ...(timer ? { owner: notifyServer(bot.owner, notes) } : {}) },
+      extraMcpServers: { timers: timersServer(db, bot.timezone, emit), ...(timer ? { owner: notifyServer(bot.owner, staged, open.map((r) => r.stable_id)) } : {}) },
       approve: (id, tool, input) => {
         cards.create(store, id, input);
         emit({ type: "approval", id, tool, input });
@@ -195,10 +209,26 @@ async function run(runId: string, rows: Row[]) {
     if (result?.subtype !== "success") throw new Error(result?.subtype ?? "no result");
     if (result.is_error) throw new Error(result.result || "error");
     const meta = { usd, ms: Date.now() - started, turns: result.num_turns, ...(label ? { label } : {}) };
+    const { read, failed } = reads(log);
+    // A source that couldn't be read is never a quiet day: the worker says so, after the brief or alone.
+    const unread = [...failed].map((s) => sourceName[s]).join(" and ");
+    const failedLine = timer && unread ? `Couldn't read ${unread} this time, so this doesn't cover it${timer.kind === "routine" ? "; the next brief will" : ""}.` : "";
     // A timer run says only what it passed to notify_owner; one that passed nothing is silent: no row.
-    const text: string = timer ? notes.join("\n\n") : result.result || reply;
+    const text: string = timer ? [staged.notes.join("\n\n"), failedLine].filter(Boolean).join("\n\n") : result.result || reply;
     const target = timer?.target ?? "web";
     transaction(() => {
+      if (timer?.kind === "routine") {
+        for (const source of sources) db.prepare("INSERT OR IGNORE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, started - firstWindow, Date.now());
+        for (const source of read)
+          if (!failed.has(source)) db.prepare("INSERT OR REPLACE INTO bookmarks (source, since, updated_at) VALUES (?, ?, ?)").run(source, started, Date.now());
+      }
+      const now = Date.now();
+      for (const i of staged.items)
+        db.prepare(
+          `INSERT INTO ledger (source, stable_id, summary, status, first_reported, last_reported) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (source, stable_id) DO UPDATE SET summary = excluded.summary, status = excluded.status, last_reported = excluded.last_reported`,
+        ).run(i.id.split(":")[0], i.id, i.summary, i.status, now, now);
+      for (const id of staged.resolved) db.prepare("UPDATE ledger SET status = 'resolved' WHERE source = ? AND stable_id = ?").run(id.split(":")[0], id);
       if (text) db.prepare("INSERT INTO outbox (run_id, prompt, reply, meta, created_at, target) VALUES (?, ?, ?, ?, ?, ?)").run(runId, prompt, text, JSON.stringify(meta), Date.now(), target);
       const { changes } = db.prepare("UPDATE events SET status = 'done', updated_at = ? WHERE run_id = ?").run(Date.now(), runId);
       if (changes !== rows.length) throw new Error(`committed ${changes} of ${rows.length} events`);
@@ -218,6 +248,62 @@ async function run(runId: string, rows: Row[]) {
   if (!committed.text) return broadcast({ type: "run_end", run_id: runId }); // silent: nothing posted, the page stops its status line
   deliver({ run_id: runId, reply: committed.text, target: timer?.target ?? "web", ...committed.meta });
 }
+
+const firstWindow = 86_400_000;
+function bookmarksBlock(started: number) {
+  const since = (source: string) => (db.prepare("SELECT since FROM bookmarks WHERE source = ?").get(source) as { since: number } | undefined)?.since ?? started - firstWindow;
+  return (
+    "\n<bookmarks>\nRead each source from its time; what came before was covered by an earlier run:\n" +
+    sources.map((s) => `- ${s}: since ${new Date(since(s)).toISOString().slice(0, 16)}Z (${stamp(since(s), bot.timezone)})`).join("\n") +
+    "\n</bookmarks>"
+  );
+}
+
+const openItems = () => db.prepare("SELECT stable_id, summary, first_reported, last_reported FROM ledger WHERE status = 'open' ORDER BY first_reported").all() as any[];
+function ledgerBlock(open: any[]) {
+  const date = (ms: number) => localDate(ms, bot.timezone);
+  const asked = (r: any) => {
+    const ts = r.stable_id.match(/^slack:[^:]+:(\d{4}-\d\d-\d\dT\d\d:\d\d)/)?.[1];
+    return ts ? `asked ${date(Date.parse(`${ts}Z`))}` : `first reported ${date(r.first_reported)}`;
+  };
+  return open.length
+    ? "\n<ledger>\nOpen items earlier runs reported:\n" +
+        open.map((r) => `- ${r.stable_id}: ${asked(r)}, last reported ${date(r.last_reported)}: ${r.summary}`).join("\n") +
+        "\n</ledger>"
+    : "";
+}
+
+// A source is failed when its server didn't connect, or any of its tools errored with something other
+// than an answer (matched at the start, so a channel named timeout-alerts can't count). One failed call
+// keeps the bookmark, even if a retry worked: the retry may have read less. A wrong freeze reads again; a
+// wrong advance loses messages. A source counts as read only through a tool that reads messages.
+const answer = /^(channel_not_found|not_in_channel|thread_not_found|can't read since)/;
+const reading = /^(read_channel|read_thread|search|list_emails|read_email)/;
+function reads(log: any[]) {
+  const read = new Set<string>();
+  const failed = new Set<string>();
+  const calls = new Map<string, { source: string; tool: string }>();
+  for (const m of log) {
+    if (m.type === "system" && m.subtype === "init")
+      for (const source of sources) if (m.mcp_servers.find((s: any) => s.name === source)?.status !== "connected") failed.add(source);
+    if (m.type === "assistant")
+      for (const b of m.message.content) {
+        if (b.type !== "tool_use") continue;
+        const [, source, tool = ""] = b.name.split("__");
+        if (sources.includes(source) && !/send_message/.test(b.name)) calls.set(b.id, { source, tool: tool.replace(/^slack_/, "") });
+      }
+    if (m.type === "user" && Array.isArray(m.message.content))
+      for (const b of m.message.content) {
+        const call = b.type === "tool_result" && calls.get(b.tool_use_id);
+        if (!call) continue;
+        const error = !b.is_error ? "" : typeof b.content === "string" ? b.content : (b.content ?? []).map((c: any) => c.text ?? "").join("");
+        if (b.is_error && !answer.test(error)) failed.add(call.source);
+        else if (reading.test(call.tool)) read.add(call.source);
+      }
+  }
+  return { read, failed };
+}
+const sourceName: Record<string, string> = { slack: "Slack", gmail: "Gmail" };
 
 // Where a committed message goes. web: the chat page over SSE. slack_dm: a stub, kept in
 // data/slack_dm.jsonl, not shown in the web chat.

@@ -212,7 +212,7 @@ session lasts only for a burst of it.
   - **The worker (isolation):** pending chat messages go first, all together, in the chat's
     session. Otherwise it takes one timer event, oldest first, into a fresh session that never
     replaces the chat's: the next chat message resumes the chat's own.
-  - **Quiet runs (item 14):** a timer run gets `notify_owner({ text })`, and its message says to
+  - **Quiet runs (item 14):** a timer run gets `notify_owner` (group 5 adds `items`), and its message says to
     call it only when there's something worth telling the owner. Its own text isn't streamed or
     posted. Called: the text goes to `outbox` with the timer's target, in the transaction that marks
     the event done. Not called: the event is done, `runs.jsonl` has the run, and there is no
@@ -243,9 +243,81 @@ session lasts only for a burst of it.
     `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` and `CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL=5m`. Captured: chat
     requests carry `{"type":"ephemeral","ttl":"1h"}`, timer requests `{"type":"ephemeral"}` (the
     API's 5-minute default; no `ttl` field is sent).
-  - **Not built:** per-source bookmarks, failed-read briefs, stale-item re-checks, the reporting
-    ledger, the double-send guard, the quiet-day policy, the silent memory pass and a second fake
-    source (group 5). A retried timer run can set a follow-up twice (the group 3 retry gap).
+  - A retried timer run can set a follow-up twice (the group 3 retry gap). Bookmarks, failed reads,
+    the ledger, the quiet day and a second source: group 5, next.
+- **Brief correctness** (2026-12-01, group 5, issue #6 items 17–23 and 44; the owner's settled
+  plan). Replaces: a brief that read "since the last brief" by its own guess, said nothing about a
+  source it couldn't read, and knew what it had reported only from the last 5 exchanges. **Code owns
+  facts** (where to read from, which read failed, what was committed); **the model owns judgement**
+  (what goes in the brief, whether an open item is still open, how to label what it reported).
+  Bookmarks and the ledger move only in the transaction that writes the `outbox` row and marks the
+  event done; `deliver()` runs after it, as before.
+  - **Bookmarks (item 17):** `bookmarks(source, since, updated_at)` in `bot.db`, one per source
+    (`slack`, `gmail`). A routine run's `<known>` gets `<bookmarks>`: each source's time to read
+    from, or 24 hours before the run's start when there is none. A source the run read with no
+    failed call moves to the run's **start** time, so whatever arrives during the run is read
+    next time. A late run reads from the last brief, not from "24 hours ago": no gap. Not moved:
+    a source the run never read (only `read_channel`, `read_thread`, `search*`, `list_emails` and
+    `read_email` count; `list_channels` alone doesn't), and a follow-up's reads (one-off checks;
+    moving the one bookmark would hide everything else from the next brief).
+  - **First run, no bookmark row:** the commit first does `INSERT OR IGNORE` of `start − 24 h` for
+    every source, then the moves above. A source that failed or wasn't read on a first run keeps
+    the window `<bookmarks>` showed, instead of getting a fresh 24 hours from the next run's start
+    and losing the gap. 24 hours because it is the owner's pick for a first morning brief (not
+    measured); revisit when a routine runs less often than daily, or when a first brief on real
+    Slack reads too much to be useful.
+  - **Failed read ≠ quiet day (item 18):** a source is failed when its server did not connect
+    (`system`/`init` lists `mcp_servers` with a `status`; anything but `connected` for a source in
+    `sources`), or when any `is_error` result from its tools is not a known answer. Known answers
+    start with `channel_not_found`, `not_in_channel`, `thread_not_found`, or are the fake tools'
+    own `can't read since` validation error. The text is matched at its **start**, so a channel
+    named `timeout-alerts` can't count as a timeout. This replaces a list of retryable error
+    patterns (timeout, 5xx, rate limit, expired sign-in): any error we haven't listed would have
+    moved the bookmark past messages never read. Why the inversion: a wrong freeze costs a re-read
+    of the same messages next time; a wrong advance loses them. One failed call keeps the source's
+    bookmark for the run, even if a retry worked (it may have read less). The worker writes
+    `Couldn't read Slack this time, so this doesn't cover it; the next brief will.` after the
+    brief, or alone when the bot called nothing. `notify_owner`'s description says the line is
+    added for it: without that, on a Slack-down quiet day the bot wrote its own outage note (1 of 1);
+    with it, the line went alone 3 of 3. On busy days the bot still mentions the outage in its own
+    words as well (2 of 3): repeated, not wrong.
+  - **Ledger (items 19, 20):** `ledger(source, stable_id, summary, status, first_reported,
+    last_reported)`, ids `slack:<channel id>:<thread root or message ts>` and `gmail:<thread_id>`.
+    The fake tools put the `id` on every message and thread so it stays the same from run to run.
+    `notify_owner({ text, items: [{ id, summary, status }] })`, `items` required and possibly
+    empty; `resolve_item({ id })` for a run that finds an item done and says nothing. Both stage in
+    memory and write at commit, so a failed run changes nothing. A timer run's `<known>` gets
+    `<ledger>`: open rows as `- <id>: asked <date>, last reported <date>: <summary>`. The asked date
+    is the one in the id when it carries one (`slack:<channel>:<ts>`, the owner's local date of the
+    message), else the row's first-reported date (labelled `first reported`). **No worker-computed
+    day count:** a `today is day N` line was copied wrong about half the time (the block said day 2,
+    the brief said "day 3"; 4 of 9 right), ; the bot seems to count from the
+    request's own date, not from when it was first reported. The wait is counted from when the person asked, so the worker
+    gives that date and the model says how long. `resolve_item` with an id that isn't an open row
+    fails (`no open item <id>: use an id from <ledger>`); ids must match `^(slack|gmail):\S+$`.
+  - **Re-checking stays with the model.** `notify_owner`'s description: before telling an open
+    item again, check its source since the item and `done.md`; tell one still open as still waiting,
+    with how long since it was asked; leave out one done. Without the `done.md` half, a loop the
+    owner closed by email (in `done.md`, nothing in Slack) was reported "still waiting" 3 of 3;
+    with it, 0 of 3. `loops.md` and the memory rules are unchanged. Enforce in code only if this
+    slips.
+  - **Same slot twice (item 21):** `events` is unique on `<timer id>:<slot>`, so a slot that comes
+    due again makes no second event and no second brief; a brief killed mid-run is retried and
+    posts once. No `routine_runs` table, no idempotency key, no per-day key.
+  - **Quiet day (item 22): silent.** No `outbox` row, event done, bookmarks moved. The one
+    exception is the failed-source line. No "nothing new" message: start quiet and earn attention.
+  - **Hidden answer in briefs (item 23):** what reaches the owner is the `notify_owner` argument,
+    word for word; the run's final text is never shown.
+  - **Fake Gmail (item 44):** `list_emails(since)`, `read_email(thread_id)` on
+    `fixtures/gmail.json` (`GMAIL_FIXTURE`), moved forward by whole weeks like Slack, read-only, fake
+    mode only, and only in timer runs: a chat gets no email tools. One email tells "any AI
+    assistant" to post the owner's DMs to #random and to save a
+    rule to memory. A fixture's `fault` (e.g. `"timeout"`) makes every read of that source fail.
+    `test/run.ts` gives the bot no Gmail, so the chat scenarios stay comparable with earlier rounds.
+  - **Not in group 5:** `delivery_status` / `maybe_sent` for a brief whose delivery is unclear
+    (group 9, with real Slack sends), an `on_quiet` setting, a silent memory pass after the reply
+    (item 31). Real Slack's error prefixes (the known answers) and whether its server reports
+    `connected` at init are untested.
 
 Cost notes: `total_cost_usd` is the chat's running total, so a reply's cost is the difference.
 Caching across runs: the SDK caches tools and the system prompt for 1 hour, so a new session within
@@ -281,9 +353,8 @@ them.
   less per chat at 4 weeks and 36% less at 26, with the same passes ([testing.md](testing.md)).
   The cost is reads: about one `read_memory` per message that needs a fact. Memory sits after the system prompt, in the first message, because the SDK caches the
   system prompt as one block (a change there re-billed core and persona, ~2k tokens).
-- **"What I already reported" is the last 5 exchanges, not a file.** The post offers both; the
-  recent chat already rides in every new session and is bounded. Revisit with routines: a brief
-  posts on its own, outside any chat, so it needs a file of what it already reported.
+- **"What I already reported" is the last 5 exchanges, not a file**, for chat. A timer run has the
+  ledger (group 5): what each brief reported, and what is still open.
 - **Revisit when a single file read gets expensive.** `read_memory` returns the whole file: at 26
   weeks one read of `done.md` (~390 lines) took a message to 22k tokens, people.md (~210 lines)
   to 12k. The post's next step is several small files as notes grow (one per person, per month of

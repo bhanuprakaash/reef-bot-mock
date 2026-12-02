@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { findChannel, knownBlock, memoryFiles, memoryServer, progressBlock, progressServer, slackServer, type Slack } from "./tools.ts";
+import { findChannel, gmailServer, knownBlock, memoryFiles, memoryServer, progressBlock, progressServer, slackServer, type Gmail, type Slack } from "./tools.ts";
 
 export type Bot = {
   name: string;
@@ -140,6 +140,7 @@ export type Turn = {
   memoryDir: string;
   memoryMode: string;
   slack: Slack | null; // null: real Slack
+  gmail?: Gmail; // fake Gmail; none: no email tools
   sessionId?: string;
   history?: Exchange[]; // earlier exchanges in this chat, for a new session
   at?: number; // when this message arrived (default: now); tests move it to let time pass
@@ -203,6 +204,7 @@ export async function runTurn(t: Turn) {
       strictMcpConfig: true,
       mcpServers: {
         slack: real ? realSlackServer : slackServer(t.slack!, t.bot.slackUser),
+        ...(t.gmail ? { gmail: gmailServer(t.gmail) } : {}),
         memory: memoryServer(t.memoryDir, t.memoryMode, t.emit, touched, t.bot.timezone),
         progress: progressServer(t.memoryDir, t.emit, touched),
         ...t.extraMcpServers,
