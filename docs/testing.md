@@ -566,6 +566,40 @@ times.
 - **Not run:** `npm run real` (the owner starts the baseline). A source whose Slack server didn't
   connect, untested as before.
 
+**Follow-up fixes, 2026-12-02** (the owner asked to fix the findings):
+
+- `edit_memory` writes the new text as given: a `$&` in it was read as a pattern (test fails before,
+  passes after).
+- **No secrets in memory** (`core.md`): held-out 106 0/3 → 3/3. Full sets after it: held-out 101–118,
+  3 runs, 52/54 (101 1/3 on length, the noise seen all day); tuning 1–27, 1 run, 26/27 (4, as
+  before). Real memory untouched.
+- **A `me.md` change is proposed by calling the tool:** see design.md, Memory. Tidy held-out 201–206,
+  3 runs each, 18/18; 206 now proposes cards for exactly its repeated and contradicting lines (3/3),
+  and no other case gets a card.
+- **Over-sure "nothing waiting" (finding from the first real chat): not changed.** In the replay
+  below, 1 of 7 briefs made a flat claim ("nobody has messaged you since the last brief") after 2
+  reads and 1 search; the others said how they looked or what they skipped. Two cases are not a
+  pattern (lessons 3); watch the real week.
+
+**Replay of the owner's last week** (`node test/replay.ts 7 [--tidy]`, real Slack read-only, folders in
+`data/replay/`): 2026-11-25 to 2026-12-01, each day a brief at 08:30 and a chat at 18:30, each message
+naming its time and asking for reads that end then; the server restarts each day. 35 of 36 Slack
+reads in the first days passed an end time at the replay moment (one chat read didn't). Limits: the
+SDK still sends today's real date, `remember` dates lines with the real date, and the chats are
+scripted, not the owner's.
+
+| Pass | Runs | Peak tokens per run | Over 40k | Cost | Memory after 7 days |
+| --- | --- | --- | --- | --- | --- |
+| Without the tidy | 14 | 20.9k–32.7k | 0 | $0.76 | `loops.md` 2 lines (510 bytes); `me.md`, `people.md`, `done.md` unchanged |
+| With the tidy | 21 | 21.5k–29.8k (tidy 3.6k–3.9k) | 0 | $1.03 | `loops.md` 3 lines (845 bytes); the rest unchanged |
+
+- **Growth is small:** after a real week the bot saved 2–3 loop lines and nothing else; no loop was
+  closed into `done.md`, no person or preference saved. Far from every trigger (5k-token files, 40k
+  sessions).
+- **The tidy:** the model ran 3 of 7 nights (only when `loops.md` changed), $0.006–0.014 each, and
+  rightly changed nothing ("three separate open loops, with no duplicates or overlaps").
+- Peaks sit at 21–33k because real Slack's tools alone are large; a brief's reads add little.
+
 **Real Slack, first baseline runs (2026-12-02):** two chats on `npm run real` (read-only, `data/real/`):
 only read tools, `rolled` and `memory` logged, `test/stats.ts` peaks 24.3k and 25.0k, the follow-up
 resumed the session; real per-bot memory unchanged. A `slack_read_channel` on a DM failed with

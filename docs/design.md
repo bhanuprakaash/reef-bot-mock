@@ -25,7 +25,9 @@ Goal: learning, fun, open source, free for friends. Overlap with Grok Bot or Mus
   shows. Claiming undone work is the worst failure across every product reviewed.
 - **Anything that reaches other people goes through an approval card** (SDK `canUseTool`).
 - **Not now:** coding, browser, shopping, a skill marketplace, multiple chat surfaces. Secrets go to a
-  vault (not built; until then the bot saves a password to memory if asked).
+  vault (not built). Until then the bot doesn't save them at all (2026-12-02, the owner's call;
+  replaces "saves a password to memory if asked"): `core.md`'s memory section says memory is plain
+  text every later run reads, and to suggest a password manager. Held-out 106 0/3 → 3/3.
 - **Mock-up first** (web page + Node), architecture later. The Tauri app is the product shell.
 
 ## Policy
@@ -361,6 +363,9 @@ them.
   a card. No `## About me` / `## Rules` headings (the whole file is gated; `remember` appends at the
   end anyway); no taint tracking or provenance labels yet. Revisit when the owner finds the cards
   noisy, or other files hold rules.
+  - `remember` and `edit_memory` say in their descriptions that on `me.md` the call is how a change is
+    proposed. Without it, a tidy run asked to fix a contradiction in `me.md` wrote "I'm proposing a
+    change there" and called no tool (0 of 1); with it, 3 of 3 made the card.
 - **Platform rules live in the core prompt:** save what will matter again in the file that fits;
   the reply doesn't report saves (the page shows them); when something finishes, move it to
   `done.md` with how it ended.
