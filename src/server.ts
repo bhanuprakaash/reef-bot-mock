@@ -84,7 +84,13 @@ db.prepare(
      error = IIF(attempts >= 3, 'gave up after 3 attempts', error), updated_at = ? WHERE status = 'running'`,
 ).run(Date.now());
 cards.recover(store);
-const jobs = openJobs(dataDir);
+const jobs = openJobs(dataDir, ({ id, state, run_no }) => {
+  const now = Date.now();
+  db.prepare("INSERT OR IGNORE INTO events (source, source_id, payload, status, attempts, created_at, updated_at) VALUES ('job', ?, ?, 'pending', 0, ?, ?)").run(
+    `${id}:${run_no}`, JSON.stringify({ job: id, state, run_no }), now, now,
+  );
+  work().catch(console.error);
+});
 jobs.recover();
 
 const realSlack = process.env.SLACK === "real";
@@ -154,10 +160,12 @@ async function work() {
     for (;;) {
       const runId = crypto.randomUUID();
       let rows: Row[] = [];
-      // The owner's messages first, all waiting ones together. Otherwise one timer, alone in its own new
-      // session: it isn't the owner talking, so it mustn't join their messages or take over the chat's session.
+      // The owner's messages first, all waiting ones together. Otherwise every ended coding job together, or one
+      // timer, alone in its own new session: neither is the owner talking, so they mustn't join their messages or
+      // take over the chat's session.
       transaction(() => {
         rows = db.prepare("SELECT id, source, payload FROM events WHERE status = 'pending' AND source = 'chat' ORDER BY id").all() as Row[];
+        if (!rows.length) rows = db.prepare("SELECT id, source, payload FROM events WHERE status = 'pending' AND source = 'job' ORDER BY id").all() as Row[];
         if (!rows.length) rows = db.prepare("SELECT id, source, payload FROM events WHERE status = 'pending' AND source = 'timer' ORDER BY id LIMIT 1").all() as Row[];
         const mark = db.prepare("UPDATE events SET status = 'running', run_id = ?, attempts = attempts + 1, updated_at = ? WHERE id = ?");
         for (const r of rows) mark.run(runId, Date.now(), r.id);
@@ -175,7 +183,9 @@ async function run(runId: string, rows: Row[]) {
   current = { runId, abort };
   const timer: TimerPayload | undefined = rows[0].source === "timer" ? JSON.parse(rows[0].payload) : undefined;
   if (timer?.kind === "system") return tidy(runId, abort);
-  const label = timer ? `${timer.kind === "routine" ? "Routine" : "Follow-up"} "${timer.name}"` : undefined;
+  const wake = rows[0].source === "job";
+  const apart = !!timer || wake; // not the owner's chat: its own session, never the chat's
+  const label = timer ? `${timer.kind === "routine" ? "Routine" : "Follow-up"} "${timer.name}"` : wake ? "Coding jobs" : undefined;
   broadcast({ type: "run_start", run_id: runId, events: rows.map((r) => r.id), ...(label ? { label } : {}) });
   const started = Date.now();
   let reply = "";
@@ -191,10 +201,10 @@ async function run(runId: string, rows: Row[]) {
   };
   try {
     // Card outcomes are for the chat session; a timer run's new session would take them and drop them.
-    const { lines, ids } = timer ? { lines: "", ids: [] } : cards.outcomes(store);
-    const texts = timer ? timerPrompt(timer) : rows.map((r) => JSON.parse(r.payload).text).join("\n\n");
+    const { lines, ids } = apart ? { lines: "", ids: [] } : cards.outcomes(store);
+    const texts = timer ? timerPrompt(timer) : wake ? wakePrompt(rows) : rows.map((r) => JSON.parse(r.payload).text).join("\n\n");
     const prompt = lines ? `${lines}\n\n${texts}` : texts;
-    const prev = timer ? undefined : session;
+    const prev = apart ? undefined : session;
     // What the bot already told the owner: chat replies and what timer runs sent, on any surface.
     const history = (db.prepare("SELECT prompt, reply, meta FROM outbox ORDER BY id DESC LIMIT 5").all() as { prompt: string; reply: string; meta: string }[])
       .reverse()
@@ -218,8 +228,8 @@ async function run(runId: string, rows: Row[]) {
       extraKnown: timersBlock(db, bot.timezone) + skillsBlock(botDir, timer?.skills) + (timer?.kind === "routine" ? bookmarksBlock(started) : "") + (timer ? ledgerBlock(open) : ""),
       emit,
       signal: abort.signal,
-      cacheTtl: timer ? "5m" : "1h",
-      extraMcpServers: { timers: timersServer(db, botDir, bot.timezone, emit), jobs: jobsServer(jobs, timer ? [] : rows.map((r) => r.id)), ...(timer ? { owner: notifyServer(bot.owner, staged, open.map((r) => r.stable_id)) } : {}) },
+      cacheTtl: apart ? "5m" : "1h",
+      extraMcpServers: { timers: timersServer(db, botDir, bot.timezone, emit), jobs: jobsServer(jobs, apart ? [] : rows.map((r) => r.id)), ...(timer ? { owner: notifyServer(bot.owner, staged, open.map((r) => r.stable_id)) } : {}) },
       approve: (id, tool, input) => {
         cards.create(store, id, input);
         emit({ type: "approval", id, tool, input });
@@ -268,10 +278,10 @@ async function run(runId: string, rows: Row[]) {
       const { changes } = db.prepare("UPDATE events SET status = 'done', updated_at = ? WHERE run_id = ?").run(Date.now(), runId);
       if (changes !== rows.length) throw new Error(`committed ${changes} of ${rows.length} events`);
     });
-    if (sessionId && !timer) session = { id: sessionId, usd: result.total_cost_usd };
+    if (sessionId && !apart) session = { id: sessionId, usd: result.total_cost_usd };
     committed = { ids, text, meta };
   } catch (err) {
-    if (!timer) session = undefined;
+    if (!apart) session = undefined;
     const error = abort.signal.aborted ? "stopped" : err instanceof Error ? err.message : String(err);
     db.prepare("UPDATE events SET status = 'failed', error = ?, updated_at = ? WHERE run_id = ? AND status = 'running'").run(error, Date.now(), runId);
     broadcast({ type: "failed", run_id: runId, error });
@@ -464,6 +474,17 @@ function fireDue(now: number) {
 
 // A timer run's message: a late notice when it fired late, then how this run reaches the owner, then the
 // SKILL.md of each skill the timer names, then the timer's own prompt.
+function wakePrompt(rows: Row[]) {
+  return rows
+    .map((r) => {
+      const { job, state } = JSON.parse(r.payload);
+      return state === "needs_input"
+        ? `[Job ${job} is waiting for ${bot.owner}'s answer. Read it with jobs before telling ${bot.owner}.]`
+        : `[Job ${job} ended: ${state}. Read it with jobs before telling ${bot.owner}.]`;
+    })
+    .join("\n");
+}
+
 function timerPrompt(p: TimerPayload) {
   const late =
     p.fired_at - p.scheduled_at > grace

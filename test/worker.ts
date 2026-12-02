@@ -305,6 +305,10 @@ function jobRows(data: string, sql: string): any[] {
 }
 const jobLog = (data: string, id: string) => fs.readFileSync(path.join(data, "jobs", `${id}.log`), "utf8");
 const jobEnded = (data: string, id: string) => jobRows(data, `SELECT id FROM jobs WHERE id = '${id}' AND state NOT IN ('queued', 'running')`).length === 1;
+const owner = loadBot(realBot).owner;
+// A job that waits for a gate file before it does its small task, so jobs can be made to end together.
+const gatedAsk = (repo: string, gate: string, word: string) =>
+  `Please start a coding job in ${repo}: first run exactly this shell command and wait for it to finish: until [ -e ${gate} ]; do sleep 1; done . Then create the file ${word}.txt containing the word ${word}, commit it, and finish. Done when ${word}.txt exists.`;
 const startedJob = (log: any[]) => toolResults(log).filter((r) => /Job j[0-9a-f]{6}/.test(r));
 
 const tests: [string, () => Promise<void>][] = [
@@ -1623,7 +1627,7 @@ const tests: [string, () => Promise<void>][] = [
       const data = path.join(dir, "data");
       fs.mkdirSync(data);
       process.env.CODING = c.file;
-      const jobs = openJobs(data);
+      const jobs = openJobs(data, () => {});
       const id = (r: any) => r.content[0].text.match(/j[0-9a-f]{6}/)![0] as string;
       const state = (i: string) => jobRows(data, `SELECT state FROM jobs WHERE id = '${i}'`)[0].state;
       const ask = { goal: CODE_ASK, repo: c.repo };
@@ -1694,6 +1698,105 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(again.session_id, done.session_id, "the follow-up continues the session");
       assert.equal(again.state, "done", again.report);
       assert.match(c.git("diff", `${again.base}...${again.branch}`), /neg/);
+      s.kill();
+    },
+  ],
+  [
+    "jobs: three jobs ending together give one bot run and one message",
+    async () => {
+      const c = codingRepo();
+      const gate = path.join(path.dirname(c.repo), "gate");
+      const f = folders();
+      const s = await start(f, { CODING: c.file });
+      const words = ["alpha", "bravo", "charlie"];
+      for (const [i, word] of words.entries()) {
+        await s.post("/chat", { id: `w${i}`, text: gatedAsk(c.repo, gate, word) });
+        await s.next("commit", i + 1);
+      }
+      const ids = jobRows(f.data, "SELECT id FROM jobs ORDER BY created_at, rowid").map((r) => r.id as string);
+      assert.equal(ids.length, 3, "three jobs");
+      await until(() => jobRows(f.data, "SELECT id FROM jobs WHERE last_activity IS NOT NULL AND state = 'running'").length === 3, 120_000);
+      // Chat goes first, so while a chat message is waiting no job event is taken: keep one waiting until all three jobs have ended.
+      const jobEvents = () => rows(f, "SELECT id FROM events WHERE source = 'job'").length;
+      let n = 0;
+      let k = s.msgs.filter((m) => m.type === "run_start").length;
+      await s.post("/chat", { id: `f${n++}`, text: "Say hi in one word." });
+      await s.next("run_start", ++k);
+      fs.writeFileSync(gate, "");
+      while (jobEvents() < 3 && n < 8) {
+        await s.post("/chat", { id: `f${n++}`, text: "Say hi in one word." });
+        await s.next("run_start", ++k);
+      }
+      await until(() => jobEvents() === 3, 120_000);
+      await until(() => rows(f, "SELECT id FROM events WHERE source = 'job' AND status IN ('done', 'failed')").length === 3, 300_000);
+      const events = rows(f, "SELECT id, source_id, status, run_id FROM events WHERE source = 'job' ORDER BY id");
+      console.log(`  ${n} filler messages; job states ${jobRows(f.data, "SELECT state FROM jobs").map((r) => r.state)}`);
+      assert.deepEqual(events.map((e) => e.source_id).sort(), ids.map((i) => `${i}:1`).sort());
+      assert.deepEqual(events.map((e) => e.status), ["done", "done", "done"]);
+      assert.equal(new Set(events.map((e) => e.run_id)).size, 1, "one run took all three events");
+      const starts = s.msgs.filter((m) => m.type === "run_start" && m.events.some((e: number) => events.some((v) => v.id === e)));
+      assert.equal(starts.length, 1, "one run_start for them");
+      assert.deepEqual([...starts[0].events].sort(), events.map((e) => e.id).sort());
+      assert.equal(starts[0].run_id, events[0].run_id);
+      const [{ n: posted }] = rows(f, `SELECT COUNT(*) AS n FROM outbox WHERE run_id = '${events[0].run_id}'`);
+      assert.equal(posted, 1, "one message");
+      const commit = s.msgs.find((m) => m.type === "commit" && m.run_id === events[0].run_id);
+      assert.equal(commit.label, "Coding jobs");
+      const run = runs(f).find((r) => r.run_id === events[0].run_id);
+      assert.equal(run.source, "job");
+      for (const id of ids) assert.match(run.prompt, new RegExp(`\\[Job ${id} ended: \\w+\\. Read it with jobs before telling ${owner}\\.\\]`));
+      const read = run.log.flatMap((m: any) => (m.type === "assistant" ? m.message.content : [])).filter((b: any) => b.type === "tool_use" && b.name === "mcp__jobs__jobs").map((b: any) => b.input.id);
+      for (const id of ids) assert.ok(read.includes(id), `read ${id} with jobs: ${read}`);
+      console.log(`  reply: ${commit.reply.replace(/\n/g, " ")}`);
+      for (const [i, id] of ids.entries()) assert.match(commit.reply, new RegExp(`${id}|${words[i]}`, "i"), `the reply mentions job ${id} (${words[i]})`);
+      s.kill();
+    },
+  ],
+  [
+    "jobs: a follow-up's end wakes the bot, and a wake run never takes the chat's session",
+    async () => {
+      const c = codingRepo();
+      const f = folders();
+      const s = await start(f, { CODING: c.file });
+      await s.post("/chat", { id: "u1", text: `Please start a coding job in ${c.repo}: ${CODE_ASK}. Done when npm test passes; check with npm test.` });
+      await until(() => rows(f, "SELECT id FROM events WHERE source = 'job' AND status = 'done'").length === 1, 300_000);
+      const [{ id }] = jobRows(f.data, "SELECT id FROM jobs");
+      await s.post("/chat", { id: "u2", text: `Job ${id} is finished. Send it a follow-up: also add a neg(a) function to add.js with a test, commit, and check with npm test.` });
+      await until(() => rows(f, "SELECT id FROM events WHERE source = 'job' AND status = 'done'").length === 2, 300_000);
+      const events = rows(f, "SELECT source_id, status, run_id FROM events WHERE source = 'job' ORDER BY id");
+      assert.deepEqual(events.map((e) => e.source_id), [`${id}:1`, `${id}:2`]);
+      assert.notEqual(events[0].run_id, events[1].run_id, "each end had its own run");
+      assert.deepEqual(jobRows(f.data, "SELECT run_no, state FROM jobs").map((r) => [r.run_no, r.state]), [[2, "done"]]);
+      const all = runs(f);
+      assert.deepEqual(all.map((r) => r.source), ["chat", "job", "chat", "job"]);
+      for (const r of [all[1], all[3]]) {
+        const commit = s.msgs.find((m) => m.type === "commit" && m.run_id === r.run_id);
+        assert.equal(commit.label, "Coding jobs", "the wake run posted its message");
+        assert.match(r.prompt, new RegExp(`^\\[Job ${id} ended: \\w+\\. Read it with jobs before telling ${owner}\\.\\]$`));
+      }
+      assert.equal(all[2].session, all[0].session, "the chat run after a wake run resumed the chat's session");
+      assert.notEqual(all[1].session, all[0].session, "the wake run has its own session");
+      assert.notEqual(all[3].session, all[0].session);
+      s.kill();
+    },
+  ],
+  [
+    "jobs: stop adds no event and wakes nothing",
+    async () => {
+      const c = codingRepo();
+      const f = folders();
+      const s = await start(f, { CODING: c.file });
+      await s.post("/chat", { id: "p1", text: gatedAsk(c.repo, path.join(path.dirname(c.repo), "never"), "delta") });
+      await s.next("commit", 1);
+      await until(() => jobRows(f.data, "SELECT id FROM jobs WHERE last_activity IS NOT NULL AND state = 'running'").length === 1, 120_000);
+      const [{ id }] = jobRows(f.data, "SELECT id FROM jobs");
+      await s.post("/chat", { id: "p2", text: `Stop job ${id}.` });
+      await s.next("commit", 2);
+      await until(() => jobRows(f.data, "SELECT id FROM jobs WHERE state = 'stopped'").length === 1, 60_000);
+      await sleep(5000);
+      assert.equal(jobRows(f.data, "SELECT state FROM jobs")[0].state, "stopped");
+      assert.equal(rows(f, "SELECT id FROM events WHERE source = 'job'").length, 0, "no job event");
+      assert.equal(s.msgs.filter((m) => m.type === "run_start").length, 2, "only the two chat runs");
       s.kill();
     },
   ],

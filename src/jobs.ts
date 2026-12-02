@@ -51,7 +51,10 @@ const age = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)}s` : ms < 3_
 
 type Run = { ac: AbortController; reason?: "stopped" | "stuck" | "limited" };
 
-export function openJobs(dataDir: string) {
+export type JobEnd = { id: string; state: string; run_no: number };
+
+// onEnd hears every end except the owner's own stop: done, failed, stuck, limited, needs_input.
+export function openJobs(dataDir: string, onEnd: (end: JobEnd) => void) {
   const db = new DatabaseSync(path.join(dataDir, "jobs.db"));
   db.exec(`
     PRAGMA journal_mode=WAL;
@@ -94,7 +97,10 @@ export function openJobs(dataDir: string) {
     const run: Run = { ac: new AbortController() };
     aborts.set(j.id, run);
     runJob(j, words, resume, run)
-      .catch((err) => update(j.id, { state: "failed", error: String(err?.message ?? err) }))
+      .catch((err) => {
+        update(j.id, { state: "failed", error: String(err?.message ?? err) });
+        onEnd({ id: j.id, state: "failed", run_no: get(j.id)!.run_no });
+      })
       .finally(() => {
         aborts.delete(j.id);
         pump();
@@ -212,6 +218,7 @@ export function openJobs(dataDir: string) {
       report = at < 0 ? none("it ended without the report headings") : body.slice(at).trim();
     }
     update(j.id, { state, error, report });
+    if (state !== "stopped") onEnd({ id: j.id, state, run_no: now.run_no });
   }
 
   // Coding is set up, and the run holds a message from the owner (what lets a job start or continue).
