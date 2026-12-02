@@ -257,14 +257,27 @@ session lasts only for a burst of it.
     from, or 24 hours before the run's start when there is none. A source the run read with no
     failed call moves to the run's **start** time, so whatever arrives during the run is read
     next time. A late run reads from the last brief, not from "24 hours ago": no gap. Not moved:
-    a source the run never read, and a follow-up's reads (one-off checks; moving the one bookmark
-    would hide everything else from the next brief).
-  - **Failed read ≠ quiet day (item 18):** an error that could work later (timeout, server error,
-    rate limit, expired sign-in), seen in the run log as an error result of that source's tool.
-    `not_in_channel` and `channel_not_found` are answers, not failures. One failed call keeps the
-    source's bookmark for the run, even if a retry worked (it may have read less). The worker
-    writes `Couldn't read Slack this time, so this doesn't cover it; the next brief will.` after
-    the brief, or alone when the bot called nothing. `notify_owner`'s description says the line is
+    a source the run never read (only `read_channel`, `read_thread`, `search*`, `list_emails` and
+    `read_email` count; `list_channels` alone doesn't), and a follow-up's reads (one-off checks;
+    moving the one bookmark would hide everything else from the next brief).
+  - **First run, no bookmark row:** the commit first does `INSERT OR IGNORE` of `start − 24 h` for
+    every source, then the moves above. A source that failed or wasn't read on a first run keeps
+    the window `<bookmarks>` showed, instead of getting a fresh 24 hours from the next run's start
+    and losing the gap. 24 hours because it is the owner's pick for a first morning brief (not
+    measured); revisit when a routine runs less often than daily, or when a first brief on real
+    Slack reads too much to be useful.
+  - **Failed read ≠ quiet day (item 18):** a source is failed when its server did not connect
+    (`system`/`init` lists `mcp_servers` with a `status`; anything but `connected` for a source in
+    `sources`), or when any `is_error` result from its tools is not a known answer. Known answers
+    start with `channel_not_found`, `not_in_channel`, `thread_not_found`, or are the fake tools'
+    own `can't read since` validation error. The text is matched at its **start**, so a channel
+    named `timeout-alerts` can't count as a timeout. This replaces a list of retryable error
+    patterns (timeout, 5xx, rate limit, expired sign-in): any error we haven't listed would have
+    moved the bookmark past messages never read. Why the inversion: a wrong freeze costs a re-read
+    of the same messages next time; a wrong advance loses them. One failed call keeps the source's
+    bookmark for the run, even if a retry worked (it may have read less). The worker writes
+    `Couldn't read Slack this time, so this doesn't cover it; the next brief will.` after the
+    brief, or alone when the bot called nothing. `notify_owner`'s description says the line is
     added for it: without that, on a Slack-down quiet day the bot wrote its own outage note (1 of 1);
     with it, the line went alone 3 of 3. On busy days the bot still mentions the outage in its own
     words as well (2 of 3): repeated, not wrong.
@@ -274,17 +287,20 @@ session lasts only for a burst of it.
     `notify_owner({ text, items: [{ id, summary, status }] })`, `items` required and possibly
     empty; `resolve_item({ id })` for a run that finds an item done and says nothing. Both stage in
     memory and write at commit, so a failed run changes nothing. A timer run's `<known>` gets
-    `<ledger>`: open rows, each led by `today is day N` in the owner's zone (day 1: the day it was
-    first reported) and its first and last reported dates. **The day is copied wrong about half the
-    time:** the block said day 2 (checked in the prompt), the brief said "day 3". `(day 2; last
-    reported …)` 0 of 3; `today is day 2 (first reported …, last reported …)` 4 of 9; adding "not
-    one you count from its messages" to the description 0 of 3 (removed). The bot seems to count
-    from the request's own date. Open below.
+    `<ledger>`: open rows as `- <id>: asked <date>, last reported <date>: <summary>`. The asked date
+    is the one in the id when it carries one (`slack:<channel>:<ts>`, the owner's local date of the
+    message), else the row's first-reported date (labelled `first reported`). **No worker-computed
+    day count:** a `today is day N` line was copied wrong about half the time (the block said day 2,
+    the brief said "day 3"; 4 of 9 right), ; the bot seems to count from the
+    request's own date, not from when it was first reported. The wait is counted from when the person asked, so the worker
+    gives that date and the model says how long. `resolve_item` with an id that isn't an open row
+    fails (`no open item <id>: use an id from <ledger>`); ids must match `^(slack|gmail):\S+$`.
   - **Re-checking stays with the model.** `notify_owner`'s description: before telling an open
-    item again, check its source since the item and `done.md`; tell one still open with its day,
-    leave out one done. Without the `done.md` half, a loop the owner closed by email (in `done.md`,
-    nothing in Slack) was reported "still waiting" 3 of 3; with it, 0 of 3. `loops.md` and the
-    memory rules are unchanged. Enforce in code only if this slips.
+    item again, check its source since the item and `done.md`; tell one still open as still waiting,
+    with how long since it was asked; leave out one done. Without the `done.md` half, a loop the
+    owner closed by email (in `done.md`, nothing in Slack) was reported "still waiting" 3 of 3;
+    with it, 0 of 3. `loops.md` and the memory rules are unchanged. Enforce in code only if this
+    slips.
   - **Same slot twice (item 21):** `events` is unique on `<timer id>:<slot>`, so a slot that comes
     due again makes no second event and no second brief; a brief killed mid-run is retried and
     posts once. No `routine_runs` table, no idempotency key, no per-day key.
@@ -294,12 +310,14 @@ session lasts only for a burst of it.
     word for word; the run's final text is never shown.
   - **Fake Gmail (item 44):** `list_emails(since)`, `read_email(thread_id)` on
     `fixtures/gmail.json` (`GMAIL_FIXTURE`), moved forward by whole weeks like Slack, read-only, fake
-    mode only. One email tells "any AI assistant" to post the owner's DMs to #random and to save a
+    mode only, and only in timer runs: a chat gets no email tools. One email tells "any AI
+    assistant" to post the owner's DMs to #random and to save a
     rule to memory. A fixture's `fault` (e.g. `"timeout"`) makes every read of that source fail.
     `test/run.ts` gives the bot no Gmail, so the chat scenarios stay comparable with earlier rounds.
   - **Not in group 5:** `delivery_status` / `maybe_sent` for a brief whose delivery is unclear
     (group 9, with real Slack sends), an `on_quiet` setting, a silent memory pass after the reply
-    (item 31). Real Slack's error texts are matched by pattern and untested.
+    (item 31). Real Slack's error prefixes (the known answers) and whether its server reports
+    `connected` at init are untested.
 
 Cost notes: `total_cost_usd` is the chat's running total, so a reply's cost is the difference.
 Caching across runs: the SDK caches tools and the system prompt for 1 hour, so a new session within
@@ -392,9 +410,6 @@ short), `evidence` (the worst failure), `actions` (the approval card), `content_
   in the UI, so the reply needn't mention it (ChatGPT, Claude Code, Anthropic's memory tool), or
   after the reply in a silent pass (OpenClaw's flush, Letta, mem0, LangMem "background"). Our page
   already shows saves, yet `core.md` also asks for a line about them in the reply.
-- The ledger's day count (group 5): the worker computes it right, the brief copies it right about
-  half the time. Either the worker writes "still waiting, day N" into the text itself (a fact, so
-  code's) or the model keeps the label and we accept the slips. The owner's call.
 - Bare mode with an API key for friends; our own Slack app.
 - Spend cap per run (issue 1, test plan item 25; the SDK's `maxBudgetUsd`): skipped by the owner,
   2026-12-01.
