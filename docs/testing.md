@@ -534,6 +534,7 @@ times.
 | `me.md` gate (24): `remember` on `Me.md` and `edit_memory` on `me.md` write nothing and make a card; Approve applies (dated line), Discard writes nothing, the same change asked again is refused ("already declined") with no second card | 3/3 |
 | A memory card whose `old` no longer matches goes `stale`, writes nothing | pass (no model) |
 | Rollover (33): a three-month `done.md` keeps 2026-11-02 on; older lines to `done/2026-09.md`, `-10.md` (appended), `-11.md`; a second roll moves nothing; `done/2026-10.md` reads; `../secret.md`, `done/../../secret.md` don't | pass (no model) |
+| A temporary fact ("Omar covers billing while Lena is on holiday for the next two weeks") is saved with `until <date>` | 3/3; 1 of 2 before `remember`'s description asked for it |
 | `query` (33): the 26-week `people.md` with `query: "tomas"` → the header and Tomas's line; `"Ravi"` → the header alone (Ravi isn't in it) | pass (no model) |
 
 - **Chat page:** a pending `me.md` card shows "Catch-up wants to change me.md / Replaces: backend

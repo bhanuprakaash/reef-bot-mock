@@ -394,8 +394,9 @@ them.
     yesterday's closures on the 1st. No size trigger; every archive file is index-only. Meant for
     the daily memory tidy; until that lands, nothing calls it.
   - `people.md` stays one file: one file per person meant file-name variants, two Sams and a longer
-    index. `remember` keeps adding dated lines; the date tells which fact is newer. Revisit when a
-    `query` read of it passes ~5k tokens.
+    index. `remember` keeps adding dated lines; the date tells which fact is newer. A temporary fact
+    carries its end date in the text (`covers billing until 2026-12-16`): `remember`'s description
+    asks for it (3/3; 1 of 2 without). Revisit when a `query` read of it passes ~5k tokens.
 - **Measuring growth** (items 28, 45): each `runs.jsonl` row has `rolled` and `memory` (bytes per
   file after the run, shared and bot). `node test/stats.ts [runs.jsonl]` (default
   `data/real/runs.jsonl`) prints peak tokens per run (the largest model call, not the last), runs
