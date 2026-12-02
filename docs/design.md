@@ -415,7 +415,8 @@ them.
     of two equal lines. Before, the model read a repeated `me.md` line and left it, 2 of 2.
   - **The model runs only when a tidied file changed since the last tidy.** Hashes are kept after the
     run, next to the files (`.tidy.json`), so `people.md`'s hash sits in the shared folder and a
-    second bot skips it. The run gets a fresh session, the 5-minute cache, and memory tools only (no
+    second bot skips it; shared files are claimed under the lock when a tidy starts, so two bots
+    tidying at once don't both take `people.md` (a failed tidy leaves them claimed until they change). The run gets a fresh session, the 5-minute cache, and memory tools only (no
     Slack, Gmail, `notify_owner`, ledger, timers or progress). No `outbox` row, no failed-source line;
     its only surface is a `me.md` card. Its message is built by code (`tidyPrompt` in `server.ts`):
     merge lines that say the same thing (newest fact, earliest date of a request), keep links, one

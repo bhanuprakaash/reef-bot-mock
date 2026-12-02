@@ -623,6 +623,15 @@ in full and that the claim was "weaker than I made it sound".
   can't express it either: `edit_memory`'s `old` must match once, and an exact repeat matches twice.
   The code pass now makes that card itself (exact duplicates are code's, per the plan). The prompt
   is unchanged from the plan.
+- **Review fixes:** two bots starting a tidy at the same moment both took `people.md` (hashes were
+  read before either saved); shared files are now claimed under the lock at the start (no-model test
+  fails before, passes after). A repeated `me.md` line no longer makes a new card every night (an
+  equal pending card is refused; checked over two tidies). After them: seeded-duplicates and
+  second-bot tests 3/3 again, each held-out case once more, 6/6, all with no `me.md` card.
+- **Full sets on this branch** (before the review fixes): `node test/worker.ts` 47/47 (memory,
+  tidy and held-out tidy tests included); tuning 1–27, 1 run, 26/27, failing 4 (as before); held-out
+  101–118, 3 runs, 49/54: 106 0/3 (vault, as before) and 101 1/3 (length; today 1/3, 3/3 and 1/3 in
+  three rounds, no memory calls: noise). Real memory untouched in every run.
 - **Tidy held-out set** (`test/tidy-heldout.ts`, written by a separate session that saw neither the
   tidy prompt, the tidy code nor the tests above; run through the server, 3 runs each):
 
