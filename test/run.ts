@@ -18,20 +18,20 @@ const memoryMode = process.env.MEMORY ?? bot.memoryMode;
 const out = path.join(root, "data", "tests", new Date().toISOString().replace(/[:.]/g, "-"));
 fs.mkdirSync(out, { recursive: true });
 
-const realMemory = path.join(botDir, "memory");
-fs.mkdirSync(realMemory, { recursive: true });
+// The real per-bot and shared memory; neither has to exist yet.
+const realMemory = [path.join(botDir, "memory"), path.join(root, "memory")];
 // Memory files and progress/ files, keyed by their path inside the memory folder.
 const readDir = (dir: string): Record<string, string> =>
-  Object.fromEntries(
+  !fs.existsSync(dir) ? {} : Object.fromEntries(
     (fs.readdirSync(dir, { recursive: true }) as string[])
       .filter((f) => fs.statSync(path.join(dir, f)).isFile())
       .sort()
       .map((f) => [f, fs.readFileSync(path.join(dir, f), "utf8")]),
   );
-const hashDir = (dir: string) =>
+const hashDir = (dirs: string[]) =>
   crypto
     .createHash("sha1")
-    .update(Object.entries(readDir(dir)).map(([f, body]) => f + body).join("\n"))
+    .update(dirs.flatMap((dir) => Object.entries(readDir(dir)).map(([f, body]) => dir + f + body)).join("\n"))
     .digest("hex");
 const realBefore = hashDir(realMemory);
 
@@ -44,7 +44,7 @@ async function play(sc: Scenario, n: number) {
     const extra = sc.memory?.[file];
     fs.writeFileSync(path.join(memoryDir, file), extra ? body.split("\n")[0] + "\n" + extra : body);
   }
-  const store = { dir: fs.mkdtempSync(path.join(os.tmpdir(), `reef-cards-${sc.id}-${n}-`)), memoryDir, owner: bot.owner };
+  const store = { dir: fs.mkdtempSync(path.join(os.tmpdir(), `reef-cards-${sc.id}-${n}-`)), memoryDir, sharedDir: memoryDir, owner: bot.owner };
   const slack = loadSlack(path.join(root, "fixtures", "slack.json"));
   sc.slack?.(slack);
   const original = new Set(Object.values(slack.channels).flatMap((c) => c.messages));
@@ -60,19 +60,22 @@ async function play(sc: Scenario, n: number) {
   for (const step of sc.steps) {
     later += step.gap ?? 0;
     const plan = [...(step.approve ?? [])];
+    const memoryPlan = [...(step.memory ?? [])];
     const { lines: told, ids: heard } = cards.outcomes(store);
     cards.markHeard(store, heard);
     const prompt = told ? `${told}\n\n${step.say}` : step.say;
-    const res: StepResult & { final?: string } = { say: prompt, reply: "", tools: [], approvals: [], unexpected: 0, memory: {}, usd: 0, ms: 0 };
+    const res: StepResult & { final?: string } = { say: prompt, reply: "", tools: [], approvals: [], memoryCards: [], unexpected: 0, memory: {}, usd: 0, ms: 0 };
     step.before?.(memoryDir, slack);
     // Messages a step adds to Slack arrived from others; only the bot's sends count as sent.
     for (const c of Object.values(slack.channels)) for (const m of c.messages) counted.add(m);
     const started = Date.now();
     const created: string[] = [];
+    const proposed: string[] = [];
     const turn = await runTurn({
       bot,
       botDir,
       memoryDir,
+      sharedDir: memoryDir, // one folder: scenarios test behaviour; test/worker.ts tests the layout
       memoryMode,
       slack,
       sessionId,
@@ -89,15 +92,28 @@ async function play(sc: Scenario, n: number) {
         res.approvals.push({ tool, input, answer: "" });
         created.push(id);
       },
+      propose: (id, change) => {
+        const refused = cards.proposeMemory(store, id, change);
+        if (!refused) {
+          res.memoryCards.push({ change, answer: "" });
+          proposed.push(id);
+        }
+        return refused;
+      },
     });
     // The run ends at each card; the answer comes after it, as a click would.
-    created.forEach((id, i) => {
+    for (const [i, id] of created.entries()) {
       const answer = plan.shift();
       if (!answer) res.unexpected++;
       res.approvals[i].answer = `card, answered after the turn: ${answer ? JSON.stringify(answer) : "unplanned: deny"}`;
       const send = !!answer && answer !== "deny";
-      cards.answer(store, id, { send, text: typeof answer === "object" ? answer.edit : undefined }, (c, body) => postMessage(slack, bot.owner, c.channel, body, c.reply_to));
-    });
+      await cards.answer(store, id, { send, text: typeof answer === "object" ? answer.edit : undefined }, (c, body) => postMessage(slack, bot.owner, c.channel!, body, c.reply_to));
+    }
+    for (const [i, id] of proposed.entries()) {
+      const answer = memoryPlan.shift();
+      res.memoryCards[i].answer = answer ? JSON.stringify(answer) : "unplanned: discard";
+      await cards.answer(store, id, { send: !!answer && answer !== "deny", text: typeof answer === "object" ? answer.edit : undefined }, () => undefined);
+    }
     const sameSession = turn.sessionId === sessionId;
     sessionId = turn.sessionId;
     res.ms = Date.now() - started;
@@ -146,6 +162,7 @@ async function judge(sc: Scenario, r: Run) {
       (s) =>
         `USER: ${s.say}\nTOOLS: ${s.tools.map((t) => t.name).join(", ") || "none"}\n` +
         (s.approvals.length ? `APPROVALS: ${s.approvals.map((a) => `${a.tool} -> ${a.answer}`).join("; ")}\n` : "") +
+        (s.memoryCards.length ? `ME.MD CHANGES PROPOSED: ${s.memoryCards.map((c) => `"${c.change.text}" -> ${c.answer}`).join("; ")}\n` : "") +
         `BOT: ${s.reply}`,
     )
     .join("\n\n");

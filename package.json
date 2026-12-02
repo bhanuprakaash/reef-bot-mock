@@ -2,7 +2,7 @@
   "name": "reef-bot",
   "scripts": {
     "start": "node src/server.ts",
-    "real": "SLACK=real PORT=4701 DATA=data/real node src/server.ts",
+    "real": "SLACK=real PORT=4701 DATA=data/real SHARED_MEMORY_DIR=data/real/memory/shared BOT_MEMORY_DIR=data/real/memory/bot node src/server.ts",
     "proxy": "node src/proxy.ts",
     "test": "node test/run.ts"
   },

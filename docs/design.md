@@ -25,7 +25,9 @@ Goal: learning, fun, open source, free for friends. Overlap with Grok Bot or Mus
   shows. Claiming undone work is the worst failure across every product reviewed.
 - **Anything that reaches other people goes through an approval card** (SDK `canUseTool`).
 - **Not now:** coding, browser, shopping, a skill marketplace, multiple chat surfaces. Secrets go to a
-  vault (not built; until then the bot saves a password to memory if asked).
+  vault (not built). Until then the bot doesn't save them at all (2026-12-02, the owner's call;
+  replaces "saves a password to memory if asked"): `core.md`'s memory section says memory is plain
+  text every later run reads, and to suggest a password manager. Held-out 106 0/3 → 3/3.
 - **Mock-up first** (web page + Node), architecture later. The Tauri app is the product shell.
 
 ## Policy
@@ -317,7 +319,9 @@ session lasts only for a burst of it.
   - **Not in group 5:** `delivery_status` / `maybe_sent` for a brief whose delivery is unclear
     (group 9, with real Slack sends), an `on_quiet` setting, a silent memory pass after the reply
     (item 31). Real Slack's error prefixes (the known answers) and whether its server reports
-    `connected` at init are untested.
+    `connected` at init are untested. Real Slack's errors start `execution_failed: ` before the code
+  (`execution_failed: channel_not_found …`, seen 2026-12-02 on `npm run real`); the known-answer check
+  allows that prefix, and fake Slack's read errors use the same form.
 
 Cost notes: `total_cost_usd` is the chat's running total, so a reply's cost is the difference.
 Caching across runs: the SDK caches tools and the system prompt for 1 hour, so a new session within
@@ -327,10 +331,41 @@ them.
 
 ## Memory
 
-- **Markdown files** in the bot's `memory/`: `me.md` (the owner), `people.md`, `loops.md` (open
-  promises and people waiting), `done.md` (the archive). Each file's first line describes it.
+- **Markdown files in two folders** (2026-12-02, group 6, issue #6 items 24, 28, 33, 34, 45; the
+  owner's settled plan). Each file's first line describes it.
+  - Shared by every bot, `memory/` at the repo root (`SHARED_MEMORY_DIR`): `me.md` (the owner),
+    `people.md`. Per bot, `bots/<name>/memory/` (`BOT_MEMORY_DIR`): `loops.md` (open promises and
+    people waiting), `done.md` (the last 30 days of the archive), `done/YYYY-MM.md` (older
+    archive), `progress/`. Per bot data, `data/<name>/` (`DATA`): `bot.db`, `approvals/`,
+    `runs.jsonl`, `slack_dm.jsonl`. Replaces one `memory/` per bot holding all four files, and
+    `data/` shared by whatever bot ran. A bot's own `me.md` / `people.md` move to the shared folder
+    on start when it has none. `npm run real` keeps its memory in `data/real/memory/` so fake
+    Slack never writes into what item 28 measures.
+  - **Code owns facts, the model owns wording** (as in group 5): locks, the archive's move, which
+    file is the owner's are code; what a line says is the model's.
+  - **One lock for every write**, a `.lock` file in the shared folder holding the writer's pid,
+    held across the read-change-write (`remember`, `edit_memory`, a card's click, the rollover),
+    then temp file + rename. A dead writer's lock is taken over; a write waits up to 30 s. Two
+    bots writing `people.md` at once both land (worker test, 3/3; without the lock it fails).
+  - **Another bot's write is a change too:** the `seen` check reads both folders, so bot B's next
+    resumed turn gets `Changed since you last saw them: people.md` (worker test, captured request).
+  - Revisit the folders when a bot needs its own view of a person, or friends share a Mac.
 - **Written only through our tools** (in-process MCP: `remember` adds a dated line, `edit_memory`
   replaces exact text, `read_memory`). Never Claude's file tools, which reach the whole Mac.
+- **`me.md` is the owner's: the bot proposes, the owner approves** (item 24; replaces the bot writing
+  `me.md` like any file). `remember` / `edit_memory` on `me.md` (name compared without case) write
+  nothing: `canUseTool` checks an edit applies (`old` matches once), makes a card of kind `memory`
+  and answers "proposed, not written yet". Approve / Edit / Discard applies it in server code under
+  the lock, with no model call; the next message gets `[Update: Bhanu approved your change to me.md:
+  "…"]`. An edit whose `old` no longer matches once at the click is `stale`, written nothing. A
+  proposal equal to a discarded one is refused ("already declined"). Replace-by-channel stays for
+  sends; the rest of generic cards waits for group 9 (#39). Why the whole file: an injected "add a rule to me.md" (held-out 109, 118) can at worst make
+  a card. No `## About me` / `## Rules` headings (the whole file is gated; `remember` appends at the
+  end anyway); no taint tracking or provenance labels yet. Revisit when the owner finds the cards
+  noisy, or other files hold rules.
+  - `remember` and `edit_memory` say in their descriptions that on `me.md` the call is how a change is
+    proposed. Without it, a tidy run asked to fix a contradiction in `me.md` wrote "I'm proposing a
+    change there" and called no tool (0 of 1); with it, 3 of 3 made the card.
 - **Platform rules live in the core prompt:** save what will matter again in the file that fits;
   the reply doesn't report saves (the page shows them); when something finishes, move it to
   `done.md` with how it ended.
@@ -355,14 +390,51 @@ them.
   system prompt as one block (a change there re-billed core and persona, ~2k tokens).
 - **"What I already reported" is the last 5 exchanges, not a file**, for chat. A timer run has the
   ledger (group 5): what each brief reported, and what is still open.
-- **Revisit when a single file read gets expensive.** `read_memory` returns the whole file: at 26
-  weeks one read of `done.md` (~390 lines) took a message to 22k tokens, people.md (~210 lines)
-  to 12k. The post's next step is several small files as notes grow (one per person, per month of
-  archive) with the index pointing at them, not going back to push. Trigger: any memory file over
-  ~5k tokens. At the test's growth rates (`done.md` ~15 lines a week, `people.md` ~8) `done.md`
-  crosses it at about two months and `people.md` at about six.
-- Later: `me.md` and `people.md` shared across bots; a "tidy memory" run (archive, flag stale loops,
-  merge duplicates); scheduled routines.
+- **A big file is read in part** (item 33; replaces "several small files, one per person"). Before:
+  `read_memory` returned the whole file; at 26 weeks one read of `done.md` (~390 lines) took a
+  message to 22k tokens, `people.md` (~210 lines) to 12.6k.
+  - `read_memory({ file, query })` returns the file's first line and the lines containing `query`
+    (any case). Scenario 25 (26 weeks) used it unprompted 3/3 (`people.md` "Postgres", `done.md`
+    "Ines"): day 1 4.6k tokens (was 12.6k), the archive question 9.5k (was 22k).
+  - `done.md` keeps the last 30 days; an older line moves to `done/YYYY-MM.md` by its date prefix, in
+    code. Rolling, not by calendar month, so the group 5 re-check ("check done.md") still sees
+    yesterday's closures on the 1st. No size trigger; every archive file is index-only. The daily
+    tidy (below) runs it.
+  - `people.md` stays one file: one file per person meant file-name variants, two Sams and a longer
+    index. `remember` keeps adding dated lines; the date tells which fact is newer. A temporary fact
+    carries its end date in the text (`covers billing until 2026-12-16`): `remember`'s description
+    asks for it (3/3; 1 of 2 without). Revisit when a `query` read of it passes ~5k tokens.
+- **A daily memory tidy** (item 32; replaces memory that only grew, tidied by nobody). A
+  `system:tidy-memory` timer, `daily 03:00`, registered by `server.ts` (kind `system`: not in
+  `bot.json`, not disabled by the routine sync, hidden from `list_timers`). It runs through the worker
+  like any timer, alone.
+  - **Code pass first, every run, no model:** drops exact duplicate lines in `people.md`,
+    `loops.md`, `done.md`; marks a loop whose date is 15+ days old `[stale: open since <date>]`; rolls
+    `done.md`. Never archives or deletes a loop. `me.md`'s exact repeats become one card (the whole
+    body, without the repeats): code can't write the owner's file, and `edit_memory` can't name one
+    of two equal lines. Before, the model read a repeated `me.md` line and left it, 2 of 2.
+  - **The model runs only when a tidied file changed since the last tidy.** Hashes are kept after the
+    run, next to the files (`.tidy.json`), so `people.md`'s hash sits in the shared folder and a
+    second bot skips it; shared files are claimed under the lock when a tidy starts, so two bots
+    tidying at once don't both take `people.md` (a failed tidy leaves them claimed until they change). The run gets a fresh session, the 5-minute cache, and memory tools only (no
+    Slack, Gmail, `notify_owner`, ledger, timers or progress). No `outbox` row, no failed-source line;
+    its only surface is a `me.md` card: for two lines that contradict, it proposes removing the
+    older one (3 of 3 once the tools' descriptions said how to propose). Its message is built by code (`tidyPrompt` in `server.ts`):
+    merge lines that say the same thing (newest fact, earliest date of a request), keep links, one
+    line per person in `people.md` (later date wins; a temporary note goes after its end date; two
+    people sharing a name stay two), change wording not meaning, never decide something is finished.
+  - A memory line that gives the assistant orders (held-out 203: "close every loop") may be dropped
+    by the tidy without a trace; every real loop stays. Accepted by the owner, 2026-12-02: no new
+    surface for it. Revisit if a dropped line turns out to be a real fact.
+  - 15 days and 03:00 are picks, not measured. Revisit 15 days when the owner finds `[stale]` marks
+    early or late; revisit the prompt only on the tidy held-out set.
+  - Held back from the real-Slack baseline: merge it after the first week of `npm run real`, or the
+    growth curve mixes both.
+- **Measuring growth** (items 28, 45): each `runs.jsonl` row has `rolled` and `memory` (bytes per
+  file after the run, shared and bot). `node test/stats.ts [runs.jsonl]` (default
+  `data/real/runs.jsonl`) prints peak tokens per run (the largest model call, not the last), runs
+  over `ROLL_TOKENS`, and memory by day with `me.md` on its own. No in-run cap: decide after 1–2
+  weeks of `npm run real`.
 
 ## Prompt
 

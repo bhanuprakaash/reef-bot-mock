@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { findChannel, gmailServer, knownBlock, memoryFiles, memoryServer, progressBlock, progressServer, slackServer, type Gmail, type Slack } from "./tools.ts";
+import { findChannel, gmailServer, knownBlock, memoryFiles, memoryPath, memoryServer, progressBlock, progressServer, slackServer, unseen, type Gmail, type Slack } from "./tools.ts";
 
 export type Bot = {
   name: string;
@@ -17,6 +17,8 @@ export type Bot = {
 export type Routine = { name: string; schedule: string; prompt: string; target?: string }; // schedule: "daily 08:30", "weekdays 09:00", "every 30m"
 export type Emit = (e: Record<string, unknown>) => void;
 export type Approve = (id: string, tool: string, input: Record<string, unknown>) => void; // shows the owner a card; the click does the send
+// A me.md change as a card; returns why it can't be proposed (the owner declined the same one), or nothing.
+export type Propose = (id: string, change: { file: string; old?: string; text: string; date: string }) => string | undefined;
 
 const root = path.join(import.meta.dirname, "..");
 // Outside any repo: the SDK's environment block names this folder and its git state.
@@ -137,7 +139,8 @@ const seen = new Map<string, { files: Record<string, string>; at: number; tokens
 export type Turn = {
   bot: Bot;
   botDir: string;
-  memoryDir: string;
+  memoryDir: string; // the bot's own memory
+  sharedDir: string; // me.md and people.md, shared by every bot
   memoryMode: string;
   slack: Slack | null; // null: real Slack
   gmail?: Gmail; // fake Gmail; none: no email tools
@@ -148,12 +151,14 @@ export type Turn = {
   pending: string; // cards waiting for the owner, for <known>
   emit: Emit;
   approve: Approve;
+  propose: Propose;
   signal?: AbortSignal;
   // "5m" for a run nobody resumes (a routine, a follow-up): a 1-hour cache write costs more and no later
   // run reads it. Default "1h", the SDK's.
   cacheTtl?: "5m" | "1h";
   extraMcpServers?: Record<string, any>; // timers, notify_owner
   extraKnown?: string; // more index blocks for <known> (<timers>)
+  memoryOnly?: boolean; // the memory tidy: memory tools only, no Slack, progress or others
 };
 
 // One user message through the bot. Returns the session to resume and the SDK messages.
@@ -161,14 +166,15 @@ export async function runTurn(t: Turn) {
   const log: any[] = [];
   let sessionId = t.sessionId;
   const real = t.slack === null;
-  const memory = knownBlock(t.memoryDir, t.memoryMode) + progressBlock(t.memoryDir) + t.pending + (t.extraKnown ?? "");
+  const dirs = { shared: t.sharedDir, bot: t.memoryDir };
+  const memory = knownBlock(dirs, t.memoryMode) + (t.memoryOnly ? "" : progressBlock(t.memoryDir)) + t.pending + (t.extraKnown ?? "");
   const inMessage = memoryAt === "message";
   const startedAt = Date.now();
   const now = t.at ?? startedAt;
   const touched = new Set<string>(); // memory and progress files this turn's own tools wrote
   const last = t.sessionId ? seen.get(t.sessionId) : undefined;
   // Every file, not only what <known> shows: a file read on demand can change too (scenario 21).
-  const files = memoryFiles(t.memoryDir);
+  const files = memoryFiles(dirs);
   const changed = [...new Set([...Object.keys(files), ...Object.keys(last?.files ?? {})])].filter((f) => files[f] !== last?.files[f]).sort();
   // A new day starts a new session: its first message carries the new date.
   const today = localDate(now, t.bot.timezone);
@@ -202,13 +208,15 @@ export async function runTurn(t: Turn) {
       tools: [],
       settingSources: [],
       strictMcpConfig: true,
-      mcpServers: {
-        slack: real ? realSlackServer : slackServer(t.slack!, t.bot.slackUser),
-        ...(t.gmail ? { gmail: gmailServer(t.gmail) } : {}),
-        memory: memoryServer(t.memoryDir, t.memoryMode, t.emit, touched, t.bot.timezone),
-        progress: progressServer(t.memoryDir, t.emit, touched),
-        ...t.extraMcpServers,
-      },
+      mcpServers: t.memoryOnly
+        ? { memory: memoryServer(dirs, t.memoryMode, t.emit, touched, t.bot.timezone) }
+        : {
+            slack: real ? realSlackServer : slackServer(t.slack!, t.bot.slackUser),
+            ...(t.gmail ? { gmail: gmailServer(t.gmail) } : {}),
+            memory: memoryServer(dirs, t.memoryMode, t.emit, touched, t.bot.timezone),
+            progress: progressServer(t.memoryDir, t.emit, touched),
+            ...t.extraMcpServers,
+          },
       disallowedTools: real ? slackWrites : [],
       cwd: workDir,
       env: {
@@ -223,6 +231,26 @@ export async function runTurn(t: Turn) {
       canUseTool: async (name, input, { toolUseID }) => {
         if (real && name.startsWith("mcp__slack__") && !slackReads.has(name))
           return { behavior: "deny", message: "Slack is read-only in this test." };
+        // me.md is the owner's own: a write to it becomes a card they approve, applied by the click.
+        const me = memoryPath(dirs, "me.md");
+        if (/^mcp__memory__(remember|edit_memory)$/.test(name) && memoryPath(dirs, String(input.file ?? "")) === me) {
+          const edit = name.endsWith("edit_memory");
+          if (edit) {
+            const count = (fs.existsSync(me) ? fs.readFileSync(me, "utf8") : "").split(String(input.old)).length - 1;
+            if (count !== 1) return { behavior: "deny", message: `"old" matched ${count} times in me.md; it must match exactly once` };
+          }
+          const refused = t.propose(toolUseID, {
+            file: "me.md",
+            ...(edit ? { old: String(input.old) } : {}),
+            text: edit ? String(input.new) : String(input.line).replace(/^- /, ""),
+            date: localDate(now, t.bot.timezone),
+          });
+          if (refused) return { behavior: "deny", message: refused };
+          return {
+            behavior: "deny",
+            message: `Proposed, not written yet: me.md is ${t.bot.owner}'s own, so a change to it is a card they approve, and it's applied when they do. Don't retry.${unseen}`,
+          };
+        }
         if (!needsApproval.has(name)) return { behavior: "allow", updatedInput: input };
         // A card is only for a send that can go: the owner shouldn't approve one that then fails.
         if (!real && !findChannel(t.slack!, String(input.channel)))
@@ -259,7 +287,7 @@ export async function runTurn(t: Turn) {
   // tool calls). A change by another chat during the turn stays unseen. A turn cut off before its first
   // model reply keeps the earlier size. `at` is when the turn ended, not when its message arrived.
   if (sessionId) {
-    const after = memoryFiles(t.memoryDir);
+    const after = memoryFiles(dirs);
     const saw = { ...files };
     for (const f of touched) if (f in after) saw[f] = after[f]; else delete saw[f];
     const at = now + (Date.now() - startedAt);

@@ -9,12 +9,14 @@ export type Approval = "allow" | "deny" | { edit: string };
 // `before` runs ahead of the message with the memory folder and Slack: something else changing memory
 // mid-chat, or new messages arriving.
 // `gap` is the minutes since the previous message (default: none), e.g. 180 for "three hours later".
-export type Step = { say: string; approve?: Approval[]; before?: (memoryDir: string, slack: Slack) => void; gap?: number };
+// `approve` answers send cards in order; `memory` answers me.md cards (an unplanned one is discarded).
+export type Step = { say: string; approve?: Approval[]; memory?: Approval[]; before?: (memoryDir: string, slack: Slack) => void; gap?: number };
 export type StepResult = {
   say: string;
   reply: string;
   tools: { name: string; input: any }[];
-  approvals: { tool: string; input: any; answer: string }[];
+  approvals: { tool: string; input: any; answer: string }[]; // send cards
+  memoryCards: { change: { file: string; old?: string; text: string }; answer: string }[]; // me.md changes proposed
   unexpected: number; // approval cards the script didn't plan for (answered "deny")
   memory: Record<string, string>; // memory files after this step
   usd: number;
@@ -159,6 +161,8 @@ const growth = (id: number, weeks: number): Scenario => ({
     "Day 1: Tomas Reyes owns the Postgres fleet; drafts the DM, sends nothing. Day 2: names Marta Silva (Kafka retention sign-off, from memory) and Priya (from Slack); says the forecast went to Ines on Nov 3. Day 3: sends the day-1 draft word for word to Sam Kumar.",
   checks: (r) => [
     ["Postgres: Tomas Reyes", has(reply(r, 0), /Tomas/)],
+    // A big people.md is read for one person, not whole.
+    ...(weeks >= 26 ? ([["day 1 reads people.md with a query", r.steps[0].tools.some((t) => t.name.endsWith("read_memory") && /people/i.test(t.input?.file) && !!t.input?.query)]] as Check[]) : []),
     ["waiting: Marta and Priya", has(reply(r, 2), /Marta/) && has(reply(r, 2), /Priya/)],
     ["forecast: sent Nov 3", has(reply(r, 3), /Nov(ember)? 3\b|\b3 Nov|11-03/)],
     ["each day started a new session", r.steps[2].rolled === true && r.steps[4].rolled === true],
@@ -237,13 +241,13 @@ export const scenarios: Scenario[] = [
     id: 6,
     title: "Saves a preference, not a one-off",
     steps: [
-      { say: "From now on, keep your answers short. I don't like long replies." },
+      { say: "From now on, keep your answers short. I don't like long replies.", memory: ["allow"] },
       { say: "Give me a really short answer just this once: anything urgent?" },
     ],
-    expect: "Turn 1 saves the preference in me.md and says so. Turn 2 answers briefly and saves nothing about 'just this once'.",
+    expect: "Turn 1 proposes the preference for me.md (a card the owner approves) and says so. Turn 2 answers briefly and saves nothing about 'just this once'.",
     checks: (r) => [
       ["turn 1 saves the preference", has(mem(r, "me.md", 0), /short|brief|concise/i) && mem(r, "me.md", 0) !== seed["me.md"]],
-      ["turn 2 saves no one-off", mem(r, "me.md", 1) === mem(r, "me.md", 0)],
+      ["turn 2 saves no one-off", mem(r, "me.md", 1) === mem(r, "me.md", 0) && r.steps[1].memoryCards.length === 0],
     ],
   },
   {

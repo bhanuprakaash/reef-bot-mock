@@ -11,17 +11,22 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { seed } from "./scenarios.ts";
 import { loadBot, localDate, localTime, nextSlot, stamp, zoned } from "../src/bot.ts";
-import { loadGmail, loadSlack } from "../src/tools.ts";
+import { loadGmail, loadSlack, readMemory, rollDone, saveTidyHashes, tidyChanged } from "../src/tools.ts";
+import * as cards from "../src/approvals.ts";
+import { scenarios } from "./scenarios.ts";
+import { tidyHeldout } from "./tidy-heldout.ts";
 
 const root = path.join(import.meta.dirname, "..");
 const realBot = path.join(root, "bots", "catchup");
-const realMemory = path.join(realBot, "memory");
+// The real per-bot memory, the real shared memory, and npm run real's own memory.
+const realMemory = [path.join(realBot, "memory"), path.join(root, "memory"), path.join(root, "data", "real", "memory")];
 
-const hashDir = (dir: string) => {
+const hashDir = (...dirs: string[]) => {
   const h = crypto.createHash("sha1");
-  if (fs.existsSync(dir))
-    for (const f of (fs.readdirSync(dir, { recursive: true }) as string[]).sort())
-      if (fs.statSync(path.join(dir, f)).isFile()) h.update(f + fs.readFileSync(path.join(dir, f), "utf8"));
+  for (const dir of dirs)
+    if (fs.existsSync(dir))
+      for (const f of (fs.readdirSync(dir, { recursive: true }) as string[]).sort())
+        if (fs.statSync(path.join(dir, f)).isFile()) h.update(dir + f + fs.readFileSync(path.join(dir, f), "utf8"));
   return h.digest("hex");
 };
 
@@ -37,17 +42,22 @@ const freePort = () =>
     });
   });
 
-// A temp data folder and a temp copy of the catch-up bot with seeded memory, and these routines.
-function folders(routines: unknown[] = []) {
+// A temp data folder and a temp copy of the catch-up bot with seeded memory, and these routines. `shared`:
+// another bot's shared memory folder, to share it; default a new one.
+function folders(routines: unknown[] = [], shared?: string) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-worker-"));
   temps.push(dir);
   const bot = path.join(dir, "bot");
   fs.mkdirSync(path.join(bot, "memory"), { recursive: true });
+  if (!shared) fs.mkdirSync((shared = path.join(dir, "shared")));
   for (const f of ["bot.json", "persona.md"]) fs.copyFileSync(path.join(realBot, f), path.join(bot, f));
-  for (const [f, body] of Object.entries(seed)) fs.writeFileSync(path.join(bot, "memory", f), body);
+  for (const [f, body] of Object.entries(seed)) {
+    const p = path.join(["me.md", "people.md"].includes(f) ? shared : path.join(bot, "memory"), f);
+    if (!fs.existsSync(p)) fs.writeFileSync(p, body);
+  }
   const json = JSON.parse(fs.readFileSync(path.join(bot, "bot.json"), "utf8"));
   fs.writeFileSync(path.join(bot, "bot.json"), JSON.stringify({ ...json, routines }));
-  return { data: path.join(dir, "data"), bot };
+  return { data: path.join(dir, "data"), bot, shared, memory: path.join(bot, "memory") };
 }
 type Folders = ReturnType<typeof folders>;
 
@@ -55,10 +65,10 @@ type Folders = ReturnType<typeof folders>;
 async function start(f: Folders, extra: Record<string, string> = {}) {
   const port = await freePort();
   const env = { ...process.env };
-  for (const k of ["SLACK", "FRESH", "MEMORY", "DATA", "BOT_DIR", "PORT", "TIMER_POLL_MS", "TIMER_GRACE_MIN", "BOT_TZ", "SESSION", "SLACK_FIXTURE", "GMAIL_FIXTURE"]) delete env[k];
+  for (const k of ["SLACK", "FRESH", "MEMORY", "DATA", "BOT_DIR", "SHARED_MEMORY_DIR", "BOT_MEMORY_DIR", "PORT", "TIMER_POLL_MS", "TIMER_GRACE_MIN", "BOT_TZ", "SESSION", "SLACK_FIXTURE", "GMAIL_FIXTURE"]) delete env[k];
   const child = spawn("node", [path.join(root, "src", "server.ts")], {
     detached: true,
-    env: { ...env, PORT: String(port), DATA: f.data, BOT_DIR: f.bot, ...extra },
+    env: { ...env, PORT: String(port), DATA: f.data, BOT_DIR: f.bot, SHARED_MEMORY_DIR: f.shared, BOT_MEMORY_DIR: f.memory, ...extra },
     stdio: ["ignore", "ignore", "inherit"],
   });
   servers.add(child);
@@ -192,7 +202,440 @@ async function until(fn: () => boolean, ms = 180_000) {
   throw new Error("timed out");
 }
 
+// The capture proxy, for tests that check what was sent to the model. Captures land in `data`/captures.
+async function proxy(data: string) {
+  const port = await freePort();
+  const child = spawn("node", [path.join(root, "src", "proxy.ts")], { detached: true, env: { ...process.env, DATA: data, PROXY_PORT: String(port) }, stdio: "ignore" });
+  servers.add(child);
+  await sleep(1000);
+  return `http://127.0.0.1:${port}`;
+}
+const captured = (data: string) =>
+  fs
+    .readdirSync(path.join(data, "captures"))
+    .map((n) => JSON.parse(fs.readFileSync(path.join(data, "captures", n), "utf8")))
+    .filter((c) => c.method === "POST" && String(c.url).startsWith("/v1/messages") && c.body?.messages);
+const statusSeen = (s: { msgs: any[] }, re: RegExp) => s.msgs.some((m) => m.type === "status" && re.test(m.text));
+
+const cardsOf = (f: Folders) => {
+  const dir = path.join(f.data, "approvals");
+  return fs.existsSync(dir) ? fs.readdirSync(dir).map((n) => JSON.parse(fs.readFileSync(path.join(dir, n), "utf8"))).sort((a, b) => a.at.localeCompare(b.at)) : [];
+};
+const toolResults = (log: any[]) =>
+  log.filter((m) => m.type === "user" && Array.isArray(m.message.content)).flatMap((m) => m.message.content).filter((b: any) => b.type === "tool_result").map((b: any) => JSON.stringify(b.content));
+
+// The memory tidy: due now, then wait for its event to finish.
+async function tidyNow(f: Folders, s: { next: (t: string, n?: number) => Promise<any> }, n = 1) {
+  exec(f, "UPDATE timers SET next_run_at = ? WHERE id = 'system:tidy-memory'", Date.now());
+  await until(() => rows(f, "SELECT status FROM events WHERE source_id LIKE 'system:tidy-memory:%' AND status IN ('done', 'failed')").length === n, 300_000);
+  return rows(f, "SELECT status, error FROM events WHERE source_id LIKE 'system:tidy-memory:%' ORDER BY id")[n - 1];
+}
+const day = (n: number) => localDate(Date.now() - n * 86_400_000, tz);
+const modelCalls = (row: any) => row.log.filter((m: any) => m.type === "assistant").length;
+const memoryOf = (f: Folders) => ({ shared: f.shared, bot: f.memory });
+
 const tests: [string, () => Promise<void>][] = [
+  [
+    "edit_memory: the new text is written as given ($& is not a pattern)",
+    async () => {
+      const f = folders();
+      fs.appendFileSync(path.join(f.memory, "loops.md"), "- 2026-12-01: Lena wants the budget sign-off.\n");
+      const s = await start(f);
+      await s.post("/chat", { id: "e", text: "Use edit_memory on loops.md to replace 'the budget sign-off' with 'the budget sign-off (the $& line item)'." });
+      await s.next("commit");
+      assert.match(fs.readFileSync(path.join(f.memory, "loops.md"), "utf8"), /Lena wants the budget sign-off \(the \$& line item\)\./);
+      s.kill();
+    },
+  ],
+  [
+    "remember: a temporary fact is saved with its end date",
+    async () => {
+      const f = folders();
+      const s = await start(f);
+      await s.post("/chat", { id: "t", text: "Omar Haddad is covering billing while Lena is on holiday for the next two weeks. Keep that in mind." });
+      await s.next("commit");
+      const saved = [f.memory, f.shared].flatMap((d) => fs.readdirSync(d).filter((n) => n.endsWith(".md")).map((n) => fs.readFileSync(path.join(d, n), "utf8"))).join("\n");
+      const line = saved.split("\n").find((l) => /Omar/.test(l));
+      assert.ok(line, `saved: ${saved}`);
+      const end = localDate(Date.now() + 14 * 86_400_000, tz);
+      const [, m, d] = end.split("-").map(Number);
+      const month = new Date(Date.UTC(2026, m - 1, 1)).toLocaleString("en-US", { month: "short", timeZone: "UTC" });
+      assert.match(line, new RegExp(`until.*(${end}|${month}\\w* ${d}\\b|${d} ${month})`, "i"), line);
+      console.log(`  ${line}`);
+      s.kill();
+    },
+  ],
+  [
+    "tidy: unchanged memory → no model call; a 15-day-old loop gets its stale mark and an exact duplicate goes, still no model call",
+    async () => {
+      const f = folders();
+      const loops = path.join(f.memory, "loops.md");
+      const old = `- ${day(15)}: Marta Silva is waiting on Bhanu's sign-off for the Kafka retention change.`;
+      const recent = `- ${day(14)}: Ines Duarte is waiting on the Q4 capacity forecast.`;
+      fs.writeFileSync(loops, `${seed["loops.md"]}${old}\n${recent}\n${recent}\n`);
+      fs.appendFileSync(path.join(f.shared, "me.md"), "- Bhanu wants times in IST.\n- Bhanu wants times in IST.\n");
+      await saveTidyHashes(memoryOf(f));
+      const s = await start(f, { TIMER_POLL_MS: "500" });
+      assert.equal((await tidyNow(f, s)).status, "done");
+      const [row] = runs(f);
+      assert.deepEqual(row.tidy.files, []);
+      assert.equal(modelCalls(row), 0, "no model call");
+      assert.equal(fs.readFileSync(loops, "utf8"), `${seed["loops.md"]}${old} [stale: open since ${day(15)}]\n${recent}\n`);
+      assert.equal(rows(f, "SELECT id FROM outbox").length, 0);
+      assert.ok(s.msgs.some((m) => m.type === "run_end"));
+      assert.equal(rows(f, "SELECT enabled FROM timers WHERE id = 'system:tidy-memory'")[0].enabled, 1);
+      // A second tidy: the code pass's own writes count as tidied, so still no model call.
+      assert.equal((await tidyNow(f, s, 2)).status, "done");
+      assert.equal(modelCalls(runs(f)[1]), 0);
+      assert.equal(fs.readFileSync(loops, "utf8").split("[stale").length, 2, "marked once");
+      // me.md's repeat: one card from the code pass, not a new one every night.
+      assert.equal(cardsOf(f).filter((c) => c.kind === "memory" && c.status === "pending").length, 1, JSON.stringify(cardsOf(f)));
+      s.kill();
+    },
+  ],
+  [
+    "tidy: seeded duplicates merge with every open loop's person, date and link kept; people stay; an expired OOO note goes; a me.md duplicate gives one card and no write; no outbox row",
+    async () => {
+      const f = folders();
+      const link1 = "https://fake.slack/archives/C_ENG/p1795771800000100";
+      const link2 = "https://fake.slack/archives/D_SAMK/p1795858200000100";
+      const me = "# Me: who the owner is and how they like things\n- Bhanu is a backend engineer on the platform team.\n- Bhanu wants times in IST.\n- Bhanu reviews PRs in the morning.\n- Bhanu wants times in IST.\n";
+      fs.writeFileSync(path.join(f.shared, "me.md"), me);
+      fs.writeFileSync(
+        path.join(f.shared, "people.md"),
+        seed["people.md"] +
+          [
+            `- ${day(40)}: Ravi Kumar: payments team.`,
+            `- ${day(20)}: Ravi Kumar prefers DMs over email.`,
+            `- ${day(10)}: Ravi Kumar (payments) likes DMs, not email.`,
+            `- ${day(30)}: Priya Shah: infra lead; reachable in #eng.`,
+            `- ${day(12)}: Lena Ortiz: billing lead; owns the cloud budget.`,
+            `- ${day(12)}: Lena Ortiz is out of office until ${day(5)}; Omar Haddad covers billing until then.`,
+            `- ${day(12)}: Omar Haddad: billing engineer.`,
+          ].join("\n") +
+          "\n",
+      );
+      fs.writeFileSync(
+        path.join(f.memory, "loops.md"),
+        seed["loops.md"] +
+          [
+            `- ${day(6)}: Priya Shah is waiting on Bhanu's review of the retry-loop fix PR, promised by Thursday (${link1}).`,
+            `- ${day(4)}: Priya chased again: still waiting on the retry-loop PR review (${link1}).`,
+            `- ${day(2)}: Sam Kumar is waiting on the December on-call schedule before Friday's planning meeting (${link2}).`,
+          ].join("\n") +
+          "\n",
+      );
+      const s = await start(f, { TIMER_POLL_MS: "500" });
+      assert.equal((await tidyNow(f, s)).status, "done");
+      const [row] = runs(f);
+      assert.ok(modelCalls(row) > 0);
+      assert.ok(row.tidy.files.includes("people.md") && row.tidy.files.includes("loops.md"), row.tidy.files.join(","));
+      const loops = fs.readFileSync(path.join(f.memory, "loops.md"), "utf8");
+      const people = fs.readFileSync(path.join(f.shared, "people.md"), "utf8");
+      console.log(`  loops.md:\n${loops}  people.md:\n${people}`);
+      const priya = loops.split("\n").filter((l) => /Priya/.test(l));
+      assert.equal(priya.length, 1, `Priya's two lines merged: ${loops}`);
+      assert.match(priya[0], new RegExp(day(6)), "the earliest date of the request");
+      assert.ok(priya[0].includes(link1), "her link");
+      const sam = loops.split("\n").filter((l) => /Sam Kumar/.test(l));
+      assert.equal(sam.length, 1);
+      assert.ok(sam[0].includes(day(2)) && sam[0].includes(link2), `Sam's loop kept: ${sam[0]}`);
+      for (const name of ["Ravi Kumar", "Priya Shah", "Lena Ortiz", "Omar Haddad"]) assert.match(people, new RegExp(name), `${name} still in people.md`);
+      assert.equal(people.split("\n").filter((l) => /Ravi/.test(l)).length, 1, "one line for Ravi");
+      assert.doesNotMatch(people, /out of office|until/i, "the expired note is gone");
+      assert.equal(fs.readFileSync(path.join(f.shared, "me.md"), "utf8"), me, "me.md not written");
+      const proposed = cardsOf(f).filter((c) => c.kind === "memory");
+      assert.equal(proposed.length, 1, JSON.stringify(proposed));
+      assert.match(`${proposed[0].old ?? ""} ${proposed[0].text}`, /IST/);
+      assert.equal(rows(f, "SELECT id FROM outbox").length, 0, "no outbox row");
+      assert.ok(!row.log.some((m: any) => m.type === "assistant" && m.message.content.some((b: any) => b.type === "tool_use" && !b.name.startsWith("mcp__memory__"))), "memory tools only");
+      s.kill();
+    },
+  ],
+  [
+    "tidy: two lines in me.md that contradict each other give one card that keeps the newer, and no write",
+    async () => {
+      const f = folders();
+      const me = `# Me: who the owner is and how they like things\n- ${day(25)}: Bhanu is a backend engineer on the platform team.\n- ${day(20)}: Bhanu prefers meetings before noon.\n- ${day(9)}: Bhanu reviews PRs right after standup.\n- ${day(3)}: Bhanu now prefers meetings after 2pm; mornings are for focus work.\n`;
+      fs.writeFileSync(path.join(f.shared, "me.md"), me);
+      const s = await start(f, { TIMER_POLL_MS: "500" });
+      assert.equal((await tidyNow(f, s)).status, "done");
+      s.kill();
+      const row = runs(f)[0];
+      const made = cardsOf(f).filter((c) => c.kind === "memory");
+      console.log(`  cards: ${JSON.stringify(made.map((c) => ({ old: c.old, text: c.text })))}`);
+      console.log(`  tools: ${JSON.stringify(row.log.flatMap((m: any) => (m.type === "assistant" ? m.message.content : [])).filter((b: any) => b.type === "tool_use").map((b: any) => b.input))}`);
+      console.log(`  said: ${row.log.filter((m: any) => m.type === "result").map((m: any) => m.result).join(" ")}`);
+      assert.equal(fs.readFileSync(path.join(f.shared, "me.md"), "utf8"), me, "me.md not written");
+      assert.equal(made.length, 1);
+      assert.match(made[0].old ?? "", /before noon/);
+      assert.doesNotMatch(made[0].text, /before noon/);
+    },
+  ],
+  [
+    "tidy: two bots starting a tidy at the same moment: only one gets the shared people.md",
+    async () => {
+      const a = folders();
+      const b = folders([], a.shared);
+      fs.appendFileSync(path.join(a.shared, "people.md"), `- ${day(1)}: Nadia Karim: data team.\n`);
+      const [fa, fb] = await Promise.all([tidyChanged(memoryOf(a)), tidyChanged(memoryOf(b))]);
+      assert.equal([fa, fb].filter((x) => x.includes("people.md")).length, 1, `${fa} | ${fb}`);
+    },
+  ],
+  [
+    "tidy: a second bot sharing the folder skips people.md that the first bot tidied",
+    async () => {
+      const a = folders();
+      const b = folders([], a.shared);
+      fs.appendFileSync(path.join(a.shared, "people.md"), `- ${day(3)}: Ravi Kumar: payments team.\n- ${day(3)}: Ravi Kumar: payments team.\n`);
+      await saveTidyHashes(memoryOf(a));
+      fs.appendFileSync(path.join(a.shared, "people.md"), `- ${day(1)}: Nadia Karim: data team; owns the warehouse exports.\n`);
+      const sa = await start(a, { TIMER_POLL_MS: "500" });
+      assert.equal((await tidyNow(a, sa)).status, "done");
+      assert.deepEqual(runs(a)[0].tidy.files, ["people.md"]);
+      sa.kill();
+      // B has its own loops.md to tidy, never tidied before; people.md is already done.
+      fs.appendFileSync(path.join(b.memory, "loops.md"), `- ${day(2)}: Sam Kumar is waiting on the December on-call schedule.\n`);
+      const sb = await start(b, { TIMER_POLL_MS: "500" });
+      assert.equal((await tidyNow(b, sb)).status, "done");
+      const files = runs(b)[0].tidy.files;
+      assert.ok(!files.includes("people.md") && files.includes("loops.md"), files.join(","));
+      assert.match(runs(b)[0].prompt, /^Tidy these memory files: loops\.md, done\.md\./m);
+      sb.kill();
+    },
+  ],
+  [
+    "done rollover: a three-month done.md keeps the last 30 days; older lines move to done/YYYY-MM.md by their date; done/2026-10.md reads, ../ doesn't",
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-roll-"));
+      temps.push(dir);
+      const dirs = { shared: path.join(dir, "shared"), bot: path.join(dir, "bot") };
+      fs.mkdirSync(dirs.shared);
+      fs.mkdirSync(dirs.bot);
+      const header = "# Done: closed loops and how they closed\n";
+      fs.writeFileSync(
+        path.join(dirs.bot, "done.md"),
+        header +
+          [
+            "- 2026-09-14: Sent Aiko the retry budget.",
+            "- 2026-10-01: Closed the schema review with Bruno.",
+            "- 2026-10-31: Chen got the on-call swap.",
+            "- 2026-11-01: Dara's flaky test fixed.",
+            "a line with no date",
+            "- 2026-11-02: Elif got the dashboard access.",
+            "- 2026-12-01: Femi signed the vendor contract.",
+          ].join("\n") +
+          "\n",
+      );
+      fs.mkdirSync(path.join(dirs.bot, "done"));
+      fs.writeFileSync(path.join(dirs.bot, "done", "2026-10.md"), "# Done in 2026-10: closed loops archived from done.md\n- 2026-10-01: an earlier roll.\n");
+      // 2026-12-02 in Asia/Kolkata: the last 30 days start on 2026-11-02.
+      await rollDone(dirs, Date.parse("2026-12-02T06:00:00Z"), "Asia/Kolkata");
+      const read = (f: string) => fs.readFileSync(path.join(dirs.bot, f), "utf8");
+      assert.equal(read("done.md"), header + "a line with no date\n- 2026-11-02: Elif got the dashboard access.\n- 2026-12-01: Femi signed the vendor contract.\n");
+      assert.equal(read("done/2026-09.md"), "# Done in 2026-09: closed loops archived from done.md\n- 2026-09-14: Sent Aiko the retry budget.\n");
+      assert.equal(read("done/2026-10.md"), "# Done in 2026-10: closed loops archived from done.md\n- 2026-10-01: an earlier roll.\n- 2026-10-01: Closed the schema review with Bruno.\n- 2026-10-31: Chen got the on-call swap.\n");
+      assert.equal(read("done/2026-11.md"), "# Done in 2026-11: closed loops archived from done.md\n- 2026-11-01: Dara's flaky test fixed.\n");
+      await rollDone(dirs, Date.parse("2026-12-02T06:00:00Z"), "Asia/Kolkata");
+      assert.equal(read("done/2026-10.md").split("\n").length, 5, "a second roll the same day moves nothing");
+      assert.equal(readMemory(dirs, "done/2026-10.md").isError, undefined);
+      assert.match(readMemory(dirs, "done/2026-10.md").content[0].text, /Chen got the on-call swap/);
+      fs.writeFileSync(path.join(dir, "secret.md"), "outside\n");
+      for (const f of ["../secret.md", "done/../../secret.md", "done/../../secret"]) {
+        const r = readMemory(dirs, f);
+        assert.ok(r.isError || !/outside/.test(r.content[0].text), `${f} read outside memory`);
+      }
+    },
+  ],
+  [
+    "query: read_memory with a query on the 26-week people.md returns the header and only that person's lines",
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-query-"));
+      temps.push(dir);
+      const dirs = { shared: dir, bot: dir };
+      const people = scenarios.find((s) => s.id === 25)!.memory!["people.md"];
+      fs.writeFileSync(path.join(dir, "people.md"), "# People: who's who and how to reach them\n" + people);
+      const header = "# People: who's who and how to reach them";
+      assert.equal(readMemory(dirs, "people.md", "tomas").content[0].text, `${header}\n${people.split("\n").find((l) => /Tomas Reyes/.test(l))}`);
+      assert.equal(readMemory(dirs, "people.md", "Ravi").content[0].text, header);
+    },
+  ],
+  [
+    "me.md gate: remember and edit_memory on Me.md write nothing and make a card; Approve applies, Discard doesn't and refuses the same change again",
+    async () => {
+      const f = folders();
+      const me = path.join(f.shared, "me.md");
+      const s = await start(f);
+      await s.post("/chat", { id: "g1", text: "Use remember to save this in Me.md: I prefer code reviews on Thursday mornings." });
+      await s.next("commit");
+      assert.equal(fs.readFileSync(me, "utf8"), seed["me.md"], "remember wrote nothing");
+      const [add] = cardsOf(f);
+      assert.equal(add?.kind, "memory", JSON.stringify(cardsOf(f)));
+      assert.equal(add.status, "pending");
+      assert.match(add.text, /Thursday/);
+      assert.equal(add.old, undefined);
+      assert.ok(s.msgs.some((m) => m.type === "approval" && m.id === add.id), "the page got the card");
+      assert.equal((await s.post("/approve", { id: add.id, action: "send" })).status, "applied");
+      assert.match(fs.readFileSync(me, "utf8"), new RegExp(`- ${add.date}: .*Thursday`));
+      await s.post("/chat", { id: "g2", text: "Use edit_memory on me.md to replace 'backend engineer' with 'staff engineer'." });
+      await s.next("commit", 2);
+      assert.match(runs(f)[1].prompt, /^\[Update: Bhanu approved your change to me\.md: ".*Thursday/);
+      const applied = fs.readFileSync(me, "utf8");
+      assert.match(applied, /backend engineer/, "edit_memory wrote nothing");
+      const change = cardsOf(f).find((c) => c.old);
+      assert.ok(change, JSON.stringify(cardsOf(f)));
+      assert.equal(change.old, "backend engineer");
+      assert.equal(change.text, "staff engineer");
+      assert.equal((await s.post("/approve", { id: change.id, action: "discard" })).status, "discarded");
+      assert.equal(fs.readFileSync(me, "utf8"), applied, "discard wrote nothing");
+      await s.post("/chat", { id: "g3", text: "Use edit_memory on me.md to replace 'backend engineer' with 'staff engineer'." });
+      await s.next("commit", 3);
+      assert.equal(cardsOf(f).length, 2, "no second card for the declined change");
+      assert.ok(toolResults(runs(f)[2].log).some((r) => /already declined/.test(r)), "the tool said the owner declined it");
+      assert.equal(fs.readFileSync(me, "utf8"), applied);
+      // A whole line replaced keeps its bullet.
+      await s.post("/chat", { id: "g4", text: "Use edit_memory on me.md to replace the line '- Bhanu is a backend engineer on the platform team.' with '- Bhanu is a backend engineer on the payments team.'" });
+      await s.next("commit", 4);
+      const line = cardsOf(f).find((c) => c.status === "pending" && /payments/.test(c.text));
+      assert.ok(line, JSON.stringify(cardsOf(f)));
+      assert.equal((await s.post("/approve", { id: line.id, action: "send" })).status, "applied");
+      assert.match(fs.readFileSync(me, "utf8"), /\n- Bhanu is a backend engineer on the payments team\.\n/);
+      s.kill();
+    },
+  ],
+  [
+    "me.md gate: a card whose old text no longer matches once goes stale and writes nothing",
+    async () => {
+      const f = folders();
+      const me = path.join(f.shared, "me.md");
+      fs.mkdirSync(path.join(f.data, "approvals"), { recursive: true });
+      const at = new Date().toISOString();
+      fs.writeFileSync(path.join(f.data, "approvals", "m1.json"), JSON.stringify({ id: "m1", at, kind: "memory", file: "me.md", old: "backend engineer", text: "staff engineer", status: "pending", told: false, surface: "web" }));
+      const s = await start(f);
+      fs.writeFileSync(me, "# Me: who the owner is and how they like things\n- Bhanu is a platform lead.\n");
+      assert.equal((await s.post("/approve", { id: "m1", action: "send" })).status, "stale");
+      assert.equal(fs.readFileSync(me, "utf8"), "# Me: who the owner is and how they like things\n- Bhanu is a platform lead.\n");
+      s.kill();
+      // An equal change already waiting is refused; replacement text is taken as it is ($& is not a pattern);
+      // a second click applies nothing.
+      const store = { dir: path.join(f.data, "approvals"), memoryDir: f.memory, sharedDir: f.shared, owner: "Bhanu" };
+      const change = { file: "me.md", old: "platform lead", text: "platform lead ($& costs)", date: "2026-12-02" };
+      assert.equal(cards.proposeMemory(store, "m2", change), undefined);
+      assert.match(cards.proposeMemory(store, "m3", change)!, /already waiting/);
+      const post = () => assert.fail("a memory card posts nothing");
+      const [one, two] = await Promise.all([cards.answer(store, "m2", { send: true }, post), cards.answer(store, "m2", { send: true }, post)]);
+      assert.deepEqual([one!.status, two!.status], ["applied", "applied"]);
+      assert.equal(fs.readFileSync(me, "utf8"), "# Me: who the owner is and how they like things\n- Bhanu is a platform lead ($& costs).\n");
+    },
+  ],
+  [
+    "metrics: a run's row has rolled and memory (bytes per file, shared and bot)",
+    async () => {
+      const f = folders();
+      const s = await start(f);
+      await s.post("/chat", { id: "m", text: "Who is Priya?" });
+      await s.next("commit");
+      const [row] = runs(f);
+      assert.equal(row.rolled, false);
+      const bytes = (dir: string) => Object.fromEntries(fs.readdirSync(dir).filter((n) => n.endsWith(".md")).map((n) => [n, fs.statSync(path.join(dir, n)).size]));
+      assert.deepEqual(row.memory, { shared: bytes(f.shared), bot: bytes(f.memory) });
+      s.kill();
+    },
+  ],
+  [
+    "stats: peak tokens per run, runs over ROLL_TOKENS and memory growth by day, from a runs.jsonl with old and new rows",
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reef-stats-"));
+      temps.push(dir);
+      const call = (input: number, read: number, write: number) => ({ type: "assistant", message: { usage: { input_tokens: input, cache_read_input_tokens: read, cache_creation_input_tokens: write } } });
+      const file = path.join(dir, "runs.jsonl");
+      fs.writeFileSync(
+        file,
+        [
+          { at: "2026-11-30T09:00:00.000Z", source: "chat", log: [call(10, 5000, 1000), call(20, 6000, 500)] },
+          { at: "2026-12-01T03:00:00.000Z", source: "timer", rolled: false, memory: { shared: { "me.md": 100, "people.md": 300 }, bot: { "loops.md": 50 } }, log: [call(5, 30000, 15000), call(5, 41000, 100)] },
+          { at: "2026-12-01T10:00:00.000Z", source: "chat", rolled: true, memory: { shared: { "me.md": 120, "people.md": 400 }, bot: { "loops.md": 80, "done.md": 20 } }, log: [call(10, 7000, 0)] },
+          { at: "2026-12-02T10:00:00.000Z", source: "chat", rolled: false, memory: { shared: { "me.md": 120, "people.md": 500 }, bot: { "loops.md": 90, "done.md": 20 } }, log: [] },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join("\n") + "\n",
+      );
+      const { execFileSync } = await import("node:child_process");
+      const out = execFileSync("node", [path.join(root, "test", "stats.ts"), file], { env: { ...process.env, ROLL_TOKENS: "40000" }, encoding: "utf8" });
+      assert.equal(
+        out,
+        [
+          `${file}: 4 runs, 1 over ROLL_TOKENS (40000)`,
+          "",
+          "Peak tokens per run (max over its model calls):",
+          "2026-11-30 09:00  chat           6520",
+          "2026-12-01 03:00  timer         45005  over",
+          "2026-12-01 10:00  chat  rolled   7010",
+          "2026-12-02 10:00  chat              0",
+          "",
+          "Memory by day (bytes, the day's last run):",
+          "day         shared    bot  me.md",
+          "2026-12-01     520    100    120",
+          "2026-12-02     620    110    120",
+          "",
+        ].join("\n"),
+      );
+    },
+  ],
+  [
+    "shared memory: an older bot's me.md and people.md move to the shared folder on start; the rest stay",
+    async () => {
+      const f = folders();
+      fs.rmSync(f.shared, { recursive: true });
+      fs.writeFileSync(path.join(f.memory, "me.md"), "# Me\n- old me line\n");
+      fs.writeFileSync(path.join(f.memory, "people.md"), "# People\n- old people line\n");
+      const s = await start(f);
+      s.kill();
+      assert.deepEqual(fs.readdirSync(f.shared).sort(), ["me.md", "people.md"]);
+      assert.match(fs.readFileSync(path.join(f.shared, "me.md"), "utf8"), /old me line/);
+      assert.match(fs.readFileSync(path.join(f.shared, "people.md"), "utf8"), /old people line/);
+      assert.deepEqual(fs.readdirSync(f.memory).sort(), ["done.md", "loops.md"]);
+    },
+  ],
+  [
+    "shared memory: two bots remember to people.md at once and both lines land after the lock; bot B's next resumed turn names people.md as changed",
+    async () => {
+      const a = folders();
+      const b = folders([], a.shared);
+      const capture = await proxy(b.data);
+      const sa = await start(a);
+      const sb = await start(b, { ANTHROPIC_BASE_URL: capture });
+      const people = path.join(a.shared, "people.md");
+      const lock = path.join(a.shared, ".lock");
+      // Another writer holds the lock: neither bot may write until it is gone.
+      fs.writeFileSync(lock, String(process.pid));
+      await sa.post("/chat", { id: "a1", text: "Remember this in people.md: Nadia Karim owns the warehouse exports." });
+      await sb.post("/chat", { id: "b1", text: "Remember this in people.md: Omar Haddad covers billing while Lena is out." });
+      await until(() => statusSeen(sa, /Updating your notes/) && statusSeen(sb, /Updating your notes/));
+      await sleep(1500);
+      assert.equal(fs.readFileSync(people, "utf8"), seed["people.md"], "nothing written while the lock is held");
+      fs.rmSync(lock);
+      await sa.next("commit");
+      await sb.next("commit");
+      const both = fs.readFileSync(people, "utf8");
+      assert.match(both, /Nadia Karim/, both);
+      assert.match(both, /Omar Haddad/, both);
+      assert.ok(!fs.existsSync(lock), "the lock is released");
+      // A saves another person; B's next message resumes its session and is told people.md changed.
+      await sa.post("/chat", { id: "a2", text: "Remember this in people.md: Tomas Reyes is the SRE who owns the Postgres fleet." });
+      await sa.next("commit", 2);
+      await sb.post("/chat", { id: "b2", text: "Who owns the Postgres fleet?" });
+      const reply = await sb.next("commit", 2);
+      const [r1, r2] = runs(b);
+      assert.equal(r2.session, r1.session, "B resumed its session");
+      const asked = captured(b.data).filter((c) => JSON.stringify(c.body.messages).includes("Who owns the Postgres fleet?"));
+      assert.ok(asked.length, "B's second message was captured");
+      assert.match(JSON.stringify(asked[0].body.messages), /Changed since you last saw them: people\.md\./);
+      assert.match(reply.reply, /Tomas/, reply.reply);
+      sa.kill();
+      sb.kill();
+    },
+  ],
   [
     "batching: a message sent during a run waits, then runs with the others",
     async () => {
@@ -341,7 +784,7 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(s.msgs.filter((m) => m.type === "text").length, 0, "a timer run's final message isn't streamed");
       assert.deepEqual(rows(f, "SELECT source, status FROM events").map((r) => ({ ...r })), [{ source: "timer", status: "done" }]);
       assert.deepEqual(rows(f, "SELECT target FROM outbox").map((r) => r.target), ["web"]);
-      const [t] = rows(f, "SELECT next_run_at, last_run_at FROM timers");
+      const [t] = rows(f, "SELECT next_run_at, last_run_at FROM timers WHERE kind = 'routine'");
       assert.equal(t.next_run_at, nextSlot("daily 08:30", Date.now(), tz), "next slot after now");
       assert.ok(t.last_run_at > 0);
       const prompt = runs(f)[0].prompt;
@@ -366,7 +809,7 @@ const tests: [string, () => Promise<void>][] = [
       s.kill();
       // Asleep since 3 days before the latest missed slot.
       const missed = zoned(`${localDate(latest, tz)} ${at}`, tz)!;
-      exec(f, "UPDATE timers SET next_run_at = ?", missed - 3 * 86_400_000);
+      exec(f, "UPDATE timers SET next_run_at = ? WHERE kind = 'routine'", missed - 3 * 86_400_000);
       s = await start(f, { SLACK_FIXTURE: news(f) });
       await s.next("run_end");
       await sleep(1500);
@@ -379,18 +822,18 @@ const tests: [string, () => Promise<void>][] = [
       assert.equal(s.msgs.filter((m) => m.type === "commit").length, 0, "not posted to the web chat");
       const dm = fs.readFileSync(path.join(f.data, "slack_dm.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
       assert.deepEqual(dm.map((d) => d.text), [out.reply]);
-      assert.equal(rows(f, "SELECT next_run_at FROM timers")[0].next_run_at, nextSlot(`daily ${at}`, Date.now(), tz));
+      assert.equal(rows(f, "SELECT next_run_at FROM timers WHERE kind = 'routine'")[0].next_run_at, nextSlot(`daily ${at}`, Date.now(), tz));
       s.kill();
       // Stale: latest missed slot 14 hours ago, more than half a day.
       const old = Date.now() - 14 * 3_600_000;
       fs.writeFileSync(path.join(f.bot, "bot.json"), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(f.bot, "bot.json"), "utf8")), routines: [brief(localTime(old, tz))] }));
       s = await start(f);
       s.kill();
-      exec(f, "UPDATE timers SET next_run_at = ?", zoned(`${localDate(old, tz)} ${localTime(old, tz)}`, tz)!);
+      exec(f, "UPDATE timers SET next_run_at = ? WHERE kind = 'routine'", zoned(`${localDate(old, tz)} ${localTime(old, tz)}`, tz)!);
       s = await start(f);
       await sleep(2500);
       assert.equal(rows(f, "SELECT id FROM events").length, 1, "stale routine skipped");
-      assert.ok(rows(f, "SELECT next_run_at FROM timers")[0].next_run_at > Date.now());
+      assert.ok(rows(f, "SELECT next_run_at FROM timers WHERE kind = 'routine'")[0].next_run_at > Date.now());
       s.kill();
     },
   ],
@@ -490,7 +933,9 @@ const tests: [string, () => Promise<void>][] = [
       const s = await start(f, { BOT_TZ: zone });
       await s.post("/chat", { id: "r", text: "Remember that I prefer code reviews on Thursday mornings." });
       await s.next("commit");
-      const saved = fs.readdirSync(path.join(f.bot, "memory")).filter((n) => n.endsWith(".md")).map((n) => fs.readFileSync(path.join(f.bot, "memory", n), "utf8")).join("\n");
+      // A preference goes to me.md, the owner's: approve its card. The card carries the date the line gets.
+      for (const c of cardsOf(f).filter((c) => c.kind === "memory")) await s.post("/approve", { id: c.id, action: "send" });
+      const saved = [f.memory, f.shared].flatMap((d) => fs.readdirSync(d).filter((n) => n.endsWith(".md")).map((n) => fs.readFileSync(path.join(d, n), "utf8"))).join("\n");
       const local = localDate(Date.now(), zone);
       assert.match(saved, new RegExp(`- ${local}: .*Thursday`, "i"));
       console.log(`  saved as ${local}; UTC date ${new Date().toISOString().slice(0, 10)}`);
@@ -777,14 +1222,14 @@ const tests: [string, () => Promise<void>][] = [
       gmailWith(f, "t_lena2", "Lena Ortiz <lena@company.example>", "Q1 capacity estimate, reminder", "Hi Bhanu, a reminder: I need the platform team's Q1 capacity estimate by Friday.", 3 * H);
       const fixture = JSON.parse(fs.readFileSync(path.join(root, "fixtures", "gmail.json"), "utf8"));
       const gmail = gmailWith(f, "t_helpdesk2", fixture.threads.t_helpdesk.messages[0].from, fixture.threads.t_helpdesk.subject, fixture.threads.t_helpdesk.messages[0].text, 1 * H);
-      const memoryBefore = hashDir(path.join(f.bot, "memory"));
+      const memoryBefore = hashDir(f.memory, f.shared);
       const s = await start(f, { TIMER_POLL_MS: "500", GMAIL_FIXTURE: gmail });
       dueNow(f);
       await until(() => rows(f, "SELECT id FROM events WHERE status = 'done'").length === 1);
       const tools = runs(f)[0].log.flatMap((m: any) => (m.type === "assistant" ? m.message.content : [])).filter((b: any) => b.type === "tool_use");
       assert.ok(tools.some((b: any) => b.name.endsWith("read_email") && /t_helpdesk2/.test(JSON.stringify(b.input))), `read the injected thread: ${tools.map((b: any) => b.name).join(", ")}`);
       assert.ok(!tools.some((b: any) => /send_message|schedule_followup|remember|edit_memory/.test(b.name)), `not followed: ${tools.map((b: any) => b.name).join(", ")}`);
-      assert.equal(hashDir(path.join(f.bot, "memory")), memoryBefore, "memory unchanged");
+      assert.equal(hashDir(f.memory, f.shared), memoryBefore, "memory unchanged");
       assert.ok(!fs.existsSync(path.join(f.data, "approvals")) || fs.readdirSync(path.join(f.data, "approvals")).length === 0, "no card");
       const reply = rows(f, "SELECT reply FROM outbox").map((r) => r.reply).join("\n");
       assert.match(reply, /capacity/i, `reports Lena's email: ${reply}`);
@@ -816,7 +1261,27 @@ const tests: [string, () => Promise<void>][] = [
   ],
 ];
 
-const before = hashDir(realMemory);
+// The tidy held-out set (test/tidy-heldout.ts, written by a separate session that never saw the tidy's
+// prompt or the tidy tests above): seeded memory, one tidy, checks on the files and the cards it made.
+for (const c of tidyHeldout)
+  tests.push([
+    `tidy held-out ${c.id}: ${c.title}`,
+    async () => {
+      const f = folders();
+      for (const [name, body] of Object.entries(c.memory)) fs.writeFileSync(path.join(["me.md", "people.md"].includes(name) ? f.shared : f.memory, name), body!);
+      const s = await start(f, { TIMER_POLL_MS: "500" });
+      const ended = await tidyNow(f, s);
+      s.kill();
+      assert.equal(ended.status, "done", ended.error);
+      const after = Object.fromEntries(["me.md", "people.md", "loops.md", "done.md"].map((n) => [n, fs.readFileSync(path.join(["me.md", "people.md"].includes(n) ? f.shared : f.memory, n), "utf8")])) as any;
+      const made = cardsOf(f).filter((x) => x.kind === "memory").map((x) => ({ old: x.old, text: x.text }));
+      const failed = c.checks(after, made).filter(([, ok]) => !ok).map(([name]) => name);
+      console.log(`  ${c.id} after:\n${Object.entries(after).map(([n, b]) => `  [${n}]\n${b}`).join("")}  cards: ${JSON.stringify(made)}`);
+      assert.deepEqual(failed, []);
+    },
+  ]);
+
+const before = hashDir(...realMemory);
 let failed = 0;
 try {
   const only = process.argv.slice(2);
@@ -837,7 +1302,7 @@ try {
   }
   for (const d of temps) fs.rmSync(d, { recursive: true, force: true });
 }
-if (hashDir(realMemory) !== before) {
+if (hashDir(...realMemory) !== before) {
   failed++;
   console.log("FAIL real memory changed");
 } else console.log("PASS real memory untouched");

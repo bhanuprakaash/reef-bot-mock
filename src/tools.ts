@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
@@ -102,9 +103,10 @@ export function slackServer(slack: Slack, owner: string) {
           if (slack.fault) return down("Slack", slack.fault);
           if (since && Number.isNaN(sinceMs(since))) return fail(`can't read since "${since}": use an ISO date or datetime`);
           const hit = find(channel);
-          if (!hit) return fail(`channel_not_found: ${channel}`);
+          // Worded like real Slack's MCP errors ("execution_failed: channel_not_found …").
+          if (!hit) return fail(`execution_failed: channel_not_found: ${channel}`);
           const [id, c] = hit;
-          if (c.private) return fail(`not_in_channel: ${c.name} is private and you're not a member`);
+          if (c.private) return fail(`execution_failed: not_in_channel: ${c.name} is private and you're not a member`);
           return text(c.messages.filter((m) => after(m.ts, since)).map((m) => show(id, m)));
         },
       ),
@@ -165,53 +167,196 @@ export function gmailServer(gmail: Gmail) {
 
 const fileName = z.string().describe("memory file, e.g. people.md");
 
-const memoryPath = (dir: string, file: string) => path.join(dir, path.basename(file.endsWith(".md") ? file : `${file}.md`));
+// Memory lives in two folders: `shared` (me.md and people.md, the same for every bot) and `bot` (the rest).
+export type Dirs = { shared: string; bot: string };
+const sharedFiles = new Set(["me.md", "people.md"]);
+// The file's name as stored: shared names compared without case, so "Me.md" is me.md.
+const archive = /^done\/\d{4}-\d{2}(\.md)?$/i; // done/YYYY-MM.md: done.md's older lines, by month
+const memoryName = (file: string) => {
+  if (archive.test(file)) return file.replace(/(\.md)?$/i, ".md").toLowerCase();
+  const name = path.basename(/\.md$/i.test(file) ? file : `${file}.md`);
+  return sharedFiles.has(name.toLowerCase()) ? name.toLowerCase() : name;
+};
+export const memoryPath = (d: Dirs, file: string) => {
+  const name = memoryName(file);
+  return path.join(sharedFiles.has(name) ? d.shared : d.bot, name);
+};
+const botFiles = (d: Dirs) => [
+  ...(fs.existsSync(d.bot) ? fs.readdirSync(d.bot).filter((f) => f.endsWith(".md") && !sharedFiles.has(f.toLowerCase())) : []),
+  ...(fs.existsSync(path.join(d.bot, "done")) ? fs.readdirSync(path.join(d.bot, "done")).map((f) => `done/${f}`).filter((f) => archive.test(f)) : []),
+];
+const memoryNames = (d: Dirs) => [...[...sharedFiles].filter((f) => fs.existsSync(path.join(d.shared, f))), ...botFiles(d)].sort();
+
+// One lock for every memory write, in the shared folder, held across the whole read-change-write: two
+// bots can write people.md at once. The file holds the writer's pid; a dead writer's lock is taken over.
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e: any) {
+    return e.code === "EPERM";
+  }
+};
+export async function locked<T>(d: Dirs, fn: () => T): Promise<T> {
+  const lock = path.join(d.shared, ".lock");
+  for (const end = Date.now() + 30_000; ; await new Promise((r) => setTimeout(r, 50))) {
+    try {
+      fs.writeFileSync(lock, String(process.pid), { flag: "wx" });
+      break;
+    } catch (e: any) {
+      if (e.code !== "EEXIST") throw e;
+    }
+    let pid = 0;
+    try {
+      pid = Number(fs.readFileSync(lock, "utf8"));
+    } catch {} // released in between: try again
+    if (pid && !alive(pid)) fs.rmSync(lock, { force: true });
+    else if (Date.now() > end) throw new Error("memory is busy (another bot is writing); try again");
+  }
+  try {
+    return fn();
+  } finally {
+    fs.rmSync(lock, { force: true });
+  }
+}
+// Temp file + rename: a reader never sees half a file.
+export const writeMemory = (p: string, body: string) => {
+  fs.writeFileSync(`${p}.tmp`, body);
+  fs.renameSync(`${p}.tmp`, p);
+};
 
 // Ends every memory write's result. The answer used to go missing right here: worked out before the
 // save, then a final message that only reported the save (testing.md, "hidden answer").
-const unseen = " The owner hasn't seen anything from this turn yet: the answer to what they asked still goes in your final message, in full.";
+export const unseen = " The owner hasn't seen anything from this turn yet: the answer to what they asked still goes in your final message, in full.";
 
-export function memoryServer(dir: string, mode: string, emit: Emit, touched: Set<string>, tz: string) {
+export function memoryServer(dirs: Dirs, mode: string, emit: Emit, touched: Set<string>, tz: string) {
   const tools = [
     tool(
       "remember",
-      "Save one fact for later as a dated line in a memory file (created if missing).",
+      "Save one fact for later as a dated line in a memory file (created if missing). A fact that holds only for a while says until when, as a date: 'Omar Haddad covers billing until 2026-12-14'. On me.md, the owner's own file, the line becomes a card they approve.",
       { file: fileName, line: z.string() },
       async ({ file, line }) => {
-        const p = memoryPath(dir, file);
+        const p = memoryPath(dirs, file);
         // The owner's date, not UTC's: a save at 1am in India is still today there.
         const entry = `- ${localDate(Date.now(), tz)}: ${line.replace(/^- /, "")}`;
-        if (!fs.existsSync(p)) fs.writeFileSync(p, `# ${path.basename(p, ".md")}\n`);
-        fs.appendFileSync(p, `${entry}\n`);
-        touched.add(path.basename(p));
+        await locked(dirs, () => writeMemory(p, `${fs.existsSync(p) ? fs.readFileSync(p, "utf8") : `# ${path.basename(p, ".md")}\n`}${entry}\n`));
+        touched.add(memoryName(file));
         emit({ type: "memory", action: "remember", file: path.basename(p), text: entry });
         return text(`saved to ${path.basename(p)}.${unseen}`);
       },
     ),
     tool(
       "edit_memory",
-      "Change or remove text in a memory file. `old` must match exactly once; empty `new` removes it.",
+      "Change or remove text in a memory file. `old` must match exactly once; empty `new` removes it. On me.md, the owner's own file, this is how you propose a change: it becomes a card they approve, and nothing is written until they do.",
       { file: fileName, old: z.string(), new: z.string() },
       async ({ file, old, new: replacement }) => {
-        const p = memoryPath(dir, file);
-        if (!fs.existsSync(p)) return fail(`no memory file ${path.basename(p)}`);
-        const body = fs.readFileSync(p, "utf8");
-        const count = body.split(old).length - 1;
-        if (count !== 1) return fail(`"old" matched ${count} times; it must match exactly once`);
-        fs.writeFileSync(p, body.replace(old, replacement).replace(/\n\n+/g, "\n"));
-        touched.add(path.basename(p));
+        const p = memoryPath(dirs, file);
+        const error = await locked(dirs, () => {
+          if (!fs.existsSync(p)) return `no memory file ${path.basename(p)}`;
+          const body = fs.readFileSync(p, "utf8");
+          const count = body.split(old).length - 1;
+          if (count !== 1) return `"old" matched ${count} times; it must match exactly once`;
+          writeMemory(p, body.replace(old, () => replacement).replace(/\n\n+/g, "\n"));
+        });
+        if (error) return fail(error);
+        touched.add(memoryName(file));
         emit({ type: "memory", action: "edit", file: path.basename(p), text: replacement || `removed: ${old}` });
         return text(`updated ${path.basename(p)}.${unseen}`);
       },
     ),
   ];
   tools.push(
-    tool("read_memory", "Read a memory file listed in the index.", { file: fileName }, async ({ file }) => {
-      const p = memoryPath(dir, file);
-      return fs.existsSync(p) ? text(fs.readFileSync(p, "utf8")) : fail(`no memory file ${path.basename(p)}`);
-    }),
+    tool(
+      "read_memory",
+      "Read a memory file listed in the index. With `query`, you get only its lines that contain it (any case) and the file's first line: for one person or topic in a big file.",
+      { file: fileName, query: z.string().optional().describe("e.g. a name: Tomas") },
+      async ({ file, query }) => readMemory(dirs, file, query),
+    ),
   );
   return createSdkMcpServer({ name: "memory", alwaysLoad: true, tools });
+}
+
+export function readMemory(d: Dirs, file: string, query?: string) {
+  const p = memoryPath(d, file);
+  if (!fs.existsSync(p)) return fail(`no memory file ${memoryName(file)}`);
+  const body = fs.readFileSync(p, "utf8");
+  if (!query) return text(body);
+  const [head, ...lines] = body.trimEnd().split("\n");
+  return text([head, ...lines.filter((l) => l.toLowerCase().includes(query.toLowerCase()))].join("\n"));
+}
+
+// done.md keeps the last 30 days; an older line moves to done/YYYY-MM.md by its date. Rolling, not by
+// calendar month, so a re-check on the 1st still sees yesterday's closures. A line without a date stays.
+export async function rollDone(d: Dirs, now: number, tz: string) {
+  const from = localDate(now - 30 * 86_400_000, tz);
+  await locked(d, () => {
+    const p = path.join(d.bot, "done.md");
+    if (!fs.existsSync(p)) return;
+    const [head, ...lines] = fs.readFileSync(p, "utf8").trimEnd().split("\n");
+    const month = (l: string) => l.match(/^- (\d{4}-\d\d)-\d\d:/)?.[1];
+    const old = (l: string) => !!month(l) && l.slice(2, 12) < from;
+    if (!lines.some(old)) return;
+    fs.mkdirSync(path.join(d.bot, "done"), { recursive: true });
+    for (const m of new Set(lines.filter(old).map(month))) {
+      const f = path.join(d.bot, "done", `${m}.md`);
+      const body = fs.existsSync(f) ? fs.readFileSync(f, "utf8") : `# Done in ${m}: closed loops archived from done.md\n`;
+      writeMemory(f, body + lines.filter((l) => old(l) && month(l) === m).join("\n") + "\n");
+    }
+    writeMemory(p, [head, ...lines.filter((l) => !old(l))].join("\n") + "\n");
+  });
+}
+
+// The daily memory tidy's code pass (code owns facts; the model run after it owns wording). A file's hash
+// is kept after each tidy, next to it (.tidy.json), so only a file changed since is given to the model, and
+// a second bot finds shared people.md already tidied.
+const tidied = ["me.md", "people.md", "loops.md", "done.md"];
+const hashOf = (p: string) => (fs.existsSync(p) ? crypto.createHash("sha1").update(fs.readFileSync(p)).digest("hex") : "");
+const hashes = (dir: string): Record<string, string> => (fs.existsSync(path.join(dir, ".tidy.json")) ? JSON.parse(fs.readFileSync(path.join(dir, ".tidy.json"), "utf8")) : {});
+// Shared files are claimed under the lock: another bot starting its tidy at the same moment skips them.
+export const tidyChanged = (d: Dirs) =>
+  locked(d, () => {
+    const changed = tidied.filter((f) => hashOf(memoryPath(d, f)) !== hashes(path.dirname(memoryPath(d, f)))[f]);
+    const shared = hashes(d.shared);
+    for (const f of changed) if (path.dirname(memoryPath(d, f)) === d.shared) shared[f] = hashOf(memoryPath(d, f));
+    writeMemory(path.join(d.shared, ".tidy.json"), JSON.stringify(shared));
+    return changed;
+  });
+export const saveTidyHashes = (d: Dirs) =>
+  locked(d, () => {
+    for (const dir of [d.shared, d.bot])
+      writeMemory(path.join(dir, ".tidy.json"), JSON.stringify(Object.fromEntries(tidied.filter((f) => path.dirname(memoryPath(d, f)) === dir).map((f) => [f, hashOf(memoryPath(d, f))]))));
+  });
+
+// me.md's exact repeated lines as one change for a card: code can't write the owner's file, and
+// edit_memory can't name one of two equal lines.
+export function meDuplicates(d: Dirs) {
+  const p = memoryPath(d, "me.md");
+  if (!fs.existsSync(p)) return;
+  const [, ...lines] = fs.readFileSync(p, "utf8").trimEnd().split("\n");
+  const kept = lines.filter((l, i) => !l.trim() || lines.indexOf(l) === i);
+  if (kept.length < lines.length) return { old: lines.join("\n"), text: kept.join("\n") };
+}
+
+// Drops exact duplicate lines (not in me.md: the owner's, changed only by a card), and marks a loop whose
+// date is 15+ days old. Never archives or deletes a loop.
+export async function tidyCode(d: Dirs, now: number, tz: string) {
+  const stale = localDate(now - 15 * 86_400_000, tz);
+  await locked(d, () => {
+    for (const f of ["people.md", "loops.md", "done.md"]) {
+      const p = memoryPath(d, f);
+      if (!fs.existsSync(p)) continue;
+      const before = fs.readFileSync(p, "utf8");
+      let lines = before.trimEnd().split("\n").filter((l, i, all) => !l.trim() || all.indexOf(l) === i);
+      if (f === "loops.md")
+        lines = lines.map((l) => {
+          const date = l.match(/^- (\d{4}-\d\d-\d\d):/)?.[1];
+          return date && date <= stale && !l.includes("[stale") ? `${l} [stale: open since ${date}]` : l;
+        });
+      const after = lines.join("\n") + "\n";
+      if (after !== before) writeMemory(p, after);
+    }
+  });
+  await rollDone(d, now, tz);
 }
 
 // Progress: one file per unfinished item (a draft waiting to be sent, a half-done task) in progress/.
@@ -305,13 +450,13 @@ export function progressBlock(dir: string) {
     : "";
 }
 
-// Every memory and progress file with its contents, keyed by its path in the memory folder.
-export const memoryFiles = (dir: string): Record<string, string> =>
-  Object.fromEntries(
-    [...fs.readdirSync(dir).filter((f) => f.endsWith(".md")), ...progressIds(dir).map((id) => `progress/${id}.md`)]
-      .sort()
-      .map((f) => [f, fs.readFileSync(path.join(dir, f), "utf8")]),
-  );
+// Every memory and progress file with its contents, from both folders: another bot's write to people.md
+// shows up as a change here too.
+export const memoryFiles = (d: Dirs): Record<string, string> =>
+  Object.fromEntries([
+    ...memoryNames(d).map((f) => [f, fs.readFileSync(memoryPath(d, f), "utf8")]),
+    ...progressIds(d.bot).map((id) => [`progress/${id}.md`, fs.readFileSync(progressFile(d.bot, id), "utf8")]),
+  ]);
 
 // A new bot's memory: one file per kind, each with its description line.
 const starter: Record<string, string> = {
@@ -321,10 +466,14 @@ const starter: Record<string, string> = {
   "done.md": "# Done: closed loops and how they closed\n",
 };
 
-export function ensureMemory(dir: string) {
+export function ensureMemory(d: Dirs) {
+  const dir = d.bot;
+  fs.mkdirSync(d.shared, { recursive: true });
   fs.mkdirSync(dir, { recursive: true });
-  for (const [file, body] of Object.entries(starter))
-    if (!fs.existsSync(path.join(dir, file))) fs.writeFileSync(path.join(dir, file), body);
+  // A bot from before the shared folder: its me.md and people.md become the shared ones, unless there are some.
+  for (const f of sharedFiles)
+    if (fs.existsSync(path.join(dir, f)) && !fs.existsSync(path.join(d.shared, f))) fs.renameSync(path.join(dir, f), path.join(d.shared, f));
+  for (const [file, body] of Object.entries(starter)) if (!fs.existsSync(memoryPath(d, file))) fs.writeFileSync(memoryPath(d, file), body);
   // Drafts saved before progress/ existed: one item each, so none is lost.
   const old = path.join(dir, "drafts.json");
   if (!fs.existsSync(old)) return;
@@ -343,19 +492,19 @@ export function ensureMemory(dir: string) {
 }
 
 // Archive files are never pushed: they only grow, and are read on demand.
-const archives = new Set(["done.md"]);
+const archives = (f: string) => f === "done.md" || f.startsWith("done/");
 
 // What goes in <known>: everything but archives (push), an index (pull), or me.md plus an index (hybrid).
-export function knownBlock(dir: string, mode: string) {
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".md")).sort();
-  const read = (f: string) => fs.readFileSync(path.join(dir, f), "utf8").trim();
+export function knownBlock(d: Dirs, mode: string) {
+  const files = memoryNames(d);
+  const read = (f: string) => fs.readFileSync(memoryPath(d, f), "utf8").trim();
   const index = (list: string[]) =>
     list.length
       ? "Memory files (read with read_memory):\n" +
         list.map((f) => `- ${f}: ${read(f).split("\n")[0].replace(/^#\s*/, "")}`).join("\n")
       : "";
   const full = (list: string[]) => list.map((f) => `<file name="${f}">\n${read(f)}\n</file>`).join("\n");
-  const pushed = mode === "push" ? files.filter((f) => !archives.has(f)) : mode === "hybrid" ? ["me.md"] : [];
+  const pushed = mode === "push" ? files.filter((f) => !archives(f)) : mode === "hybrid" ? ["me.md"] : [];
   return [full(pushed), index(files.filter((f) => !pushed.includes(f)))].filter(Boolean).join("\n");
 }
 
@@ -391,7 +540,7 @@ export function timersServer(db: DatabaseSync, tz: string, emit: Emit) {
         },
       ),
       tool("list_timers", "List the owner's routines (read-only) and your follow-ups that haven't run yet.", {}, async () => {
-        const rows = db.prepare("SELECT * FROM timers WHERE enabled = 1 ORDER BY next_run_at").all() as TimerRow[];
+        const rows = db.prepare("SELECT * FROM timers WHERE enabled = 1 AND kind != 'system' ORDER BY next_run_at").all() as TimerRow[];
         return text(
           rows.length
             ? rows.map((t) => `- ${t.id} (${t.kind === "routine" ? `routine, ${t.schedule}` : "follow-up"}) ${t.name}, next ${stamp(t.next_run_at, tz)}: ${t.prompt}`).join("\n")
