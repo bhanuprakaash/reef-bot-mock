@@ -935,8 +935,13 @@ forbidden-path job once each; each passed alone.
   second `/approve` returned the same card and sent nothing. The DM held exactly the card's text, with
   a "Sent using Claude" line Slack's app adds under it (the settle check matches the first line, so
   the footer doesn't change it).
-- Not run yet: a real brief to the owner's DM (it sends with no click; waits for the owner's yes) and a
-  real crash mid-send.
+- **Real brief to the owner's DM (2026-12-03),** on the owner's yes: a temporary bot whose one
+  routine (`target: "slack_dm"`, `SLACK_USER` the owner's id) fired once. The brief (845 characters,
+  several paragraphs, a link) reached the owner's DM once with the same text; the outbox row went
+  `sending` → `sent`, and the Slack bookmark moved to the run's start only then. Slack showed `-`
+  bullets as `•` and wrapped the link; the settle check reads only the first line, which came through
+  unchanged.
+- Not run yet: a real crash mid-send.
 
 What the rounds found:
 
