@@ -929,9 +929,14 @@ forbidden-path job once each; each passed alone.
   the log must be kept outside `runTurn` to be read after the throw.
 - The model also names an expired sign-in in its own words, so the expiry shows twice (as with the
   failed-read line): repeated, not wrong.
-- Not run yet, by the owner's call (2026-12-02: ship now, test later): a real click send to a person
-  the owner names, a real brief to the owner's DM, and a real crash mid-send. Until then the send run
-  is proven only on fake Slack.
+- **Real click send (2026-12-03),** to the person the owner named, on the owner's real Slack (a
+  temporary bot with no routines): the bot's `send_message` made a card for the user id; the owner
+  clicked Send in the page; the send run posted one DM, the card went `sent` with Slack's link, and a
+  second `/approve` returned the same card and sent nothing. The DM held exactly the card's text, with
+  a "Sent using Claude" line Slack's app adds under it (the settle check matches the first line, so
+  the footer doesn't change it).
+- Not run yet: a real brief to the owner's DM (it sends with no click; waits for the owner's yes) and a
+  real crash mid-send.
 
 What the rounds found:
 
